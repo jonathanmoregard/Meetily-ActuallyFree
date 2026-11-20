@@ -125,6 +125,37 @@ pub async fn show_simple_notification(
     }
 }
 
+/// Meeting Detection's native prompt for a detected meeting.
+///
+/// Linux: "<App> meeting detected" / "Transcribe this meeting?" with Start
+/// recording and Skip buttons (see `native_linux`). Elsewhere: the same
+/// notification the frontend used to send through `show_simple_notification`
+/// (Windows adds its own Start recording button in `native_windows`).
+#[tauri::command]
+pub async fn show_meeting_detected_notification(
+    app: String,
+    manager_state: State<'_, NotificationManagerState<Wry>>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let notification = crate::notifications::native_linux::meeting_detected_notification(&app);
+    #[cfg(not(target_os = "linux"))]
+    let notification = Notification::new(
+        format!("{app} meeting detected"),
+        "Start recording this meeting now?",
+        NotificationType::Test,
+    );
+
+    let manager_lock = manager_state.read().await;
+    if let Some(manager) = manager_lock.as_ref() {
+        manager
+            .show_notification(notification)
+            .await
+            .map_err(|e| format!("Failed to show notification: {}", e))
+    } else {
+        Err("Notification manager not initialized".to_string())
+    }
+}
+
 /// Show a test notification
 #[tauri::command]
 pub async fn show_test_notification(

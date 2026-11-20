@@ -49,6 +49,21 @@ impl<R: Runtime> SystemNotificationHandler<R> {
             }
         }
 
+        // Linux: the plugin cannot add buttons, so prompts with a start action
+        // go over D-Bus directly. On failure fall through to a plain toast.
+        #[cfg(target_os = "linux")]
+        if crate::notifications::native_linux::wants_actions(&notification) {
+            match crate::notifications::native_linux::show_with_actions(&self.app_handle, &notification) {
+                Ok(()) => {
+                    log_info!("Showed Linux notification with actions: {}", notification.title);
+                    return Ok(());
+                }
+                Err(e) => {
+                    log_error!("Linux actionable notification failed ({e}); falling back to Tauri plugin");
+                }
+            }
+        }
+
         // Use Tauri notification for all platforms
         log_info!("Showing Tauri notification: {}", notification.title);
 

@@ -92,6 +92,21 @@ background tab is missed; Wayland-only sessions expose no window titles, so
 browsers are not detected there; Flatpak apps report a namespaced PID that
 matches no window.
 
+The prompt goes through `show_meeting_detected_notification`, which keeps the
+previous title/body elsewhere and on Linux builds "<App> meeting detected" /
+"Transcribe this meeting?" with **Start recording** and **Skip** buttons
+(`notifications/native_linux.rs`). It passes through the notification manager's
+consent/DND checks. `notify-rust` raises it over the freedesktop D-Bus API and
+a dedicated thread waits for the choice; only the start action emits
+`start-recording-from-notification`, the start path the Windows toast uses.
+Skip, a body click, dismissal or expiry do nothing. If the notification server
+is unreachable, a plain plugin notification is shown and the in-app toast still
+offers Start. Recording starts without a click only when Labs meeting
+automation is on. The notification server must advertise `actions` (Cinnamon
+6.6.9 does); `native_linux::tests` covers the text, the buttons and that only
+the start id starts. Clicking the buttons in a live session has not been
+exercised.
+
 ## Feature 3: audio and transcript seeking
 
 `get_meeting_playback_audio` resolves the saved mixed audio for a meeting.

@@ -231,6 +231,10 @@ futures-channel = "0.3.31"
 libpulse-binding = "2.30.1"
 libpulse-simple-binding = "2.29.0"
 
+# Desktop notifications with action buttons (meeting consent prompt). Already
+# in the graph via tauri-plugin-notification, which cannot add actions on Linux.
+notify-rust = "4.17"
+
 [dev-dependencies]
 tempfile = "3.3.0"
 infer = "0.15"
