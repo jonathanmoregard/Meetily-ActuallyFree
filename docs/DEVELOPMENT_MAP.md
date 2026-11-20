@@ -199,6 +199,16 @@ state for dialogs, including native activation events and stale-response guards.
 Live ASR and post-call ASR defaults are independent. Optional Whisper activation
 saves the **post-call** default; it must not replace the live Parakeet selection.
 
+Whisper models come from `config.rs::WHISPER_MODEL_CATALOG` plus
+`whisper_engine.rs::discover_custom_models`: any other `ggml-<name>.bin` in the
+models directory (at least 1 MiB, ggml/GGUF header) is listed as `<name>`,
+Available, in both `discover_models` and `discover_models_standalone`. This is
+how fine-tunes such as KB-Whisper (`ggml-kb-whisper-large.bin`) become
+selectable; they have no download URL. Accuracy/speed labels for these are
+inferred from the size word in the name. `custom_model_tests` and
+`standalone_discovery_tests` cover discovery with synthetic header-only files;
+loading a real KB-Whisper model has not been tested here.
+
 ## 4. Optional download ownership and UI synchronization
 
 ### October integration interfaces

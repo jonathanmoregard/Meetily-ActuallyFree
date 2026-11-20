@@ -265,7 +265,10 @@ impl WhisperEngine {
             
             models.push(model_info);
         }
-        
+
+        // User-supplied ggml models (e.g. KB-Whisper) dropped into the same dir.
+        models.extend(discover_custom_models(models_dir));
+
         // Update internal cache
         let mut available_models = self.available_models.write().await;
         available_models.clear();
@@ -1171,5 +1174,136 @@ impl WhisperEngine {
         }
 
         Ok(())
+    }
+}
+
+/// Extra ggml models dropped into the models directory, beyond the catalog.
+///
+/// A regular `ggml-<name>.bin` file of at least 1 MiB whose header carries a
+/// ggml/GGUF magic is listed as model `<name>` (the app derives filenames as
+/// `ggml-{name}.bin` everywhere). Catalog filenames are skipped; they are
+/// reported by the catalog with their own size checks.
+pub(crate) fn discover_custom_models(models_dir: &std::path::Path) -> Vec<ModelInfo> {
+    use std::io::Read;
+
+    let Ok(entries) = std::fs::read_dir(models_dir) else {
+        return Vec::new();
+    };
+    let has_ggml_magic = |path: &std::path::Path| {
+        let mut header = [0u8; 4];
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut header))
+            .is_ok_and(|_| [b"ggml", b"GGUF", b"ggmf", b"lmgg", b"FUGU", b"fmgg"].contains(&&header))
+    };
+
+    let mut models: Vec<ModelInfo> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let filename = entry.file_name().into_string().ok()?;
+            let name = filename.strip_prefix("ggml-")?.strip_suffix(".bin")?;
+            if name.is_empty() || WHISPER_MODEL_CATALOG.iter().any(|&(_, f, ..)| f == filename) {
+                return None;
+            }
+            let metadata = entry.metadata().ok().filter(|m| m.is_file())?;
+            let path = entry.path();
+            if metadata.len() < 1024 * 1024 || !has_ggml_magic(&path) {
+                return None;
+            }
+            // The UI only knows these labels; the filename's size class is the
+            // best available hint (e.g. kb-whisper-large).
+            let (accuracy, speed) = ["large", "medium", "small", "base", "tiny"]
+                .iter()
+                .find(|size| name.contains(*size))
+                .map_or(("Good", "Medium"), |size| match *size {
+                    "large" => ("High", "Slow"),
+                    "medium" => ("High", "Medium"),
+                    "small" => ("Good", "Medium"),
+                    "base" => ("Good", "Fast"),
+                    _ => ("Decent", "Very Fast"),
+                });
+            Some(ModelInfo {
+                name: name.to_string(),
+                size_mb: (metadata.len() / (1024 * 1024)) as u32,
+                accuracy: accuracy.to_string(),
+                speed: speed.to_string(),
+                status: ModelStatus::Available,
+                description: format!("Custom model ({filename})"),
+                path,
+            })
+        })
+        .collect();
+    models.sort_by(|a, b| a.name.cmp(&b.name));
+    models
+}
+
+#[cfg(test)]
+mod custom_model_tests {
+    use super::{discover_custom_models, ModelStatus, WhisperEngine};
+    use std::io::Write;
+    use std::path::Path;
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn write_model(dir: &Path, filename: &str, magic: &[u8], size: u64) {
+        let mut file = std::fs::File::create(dir.join(filename)).unwrap();
+        file.write_all(magic).unwrap();
+        file.set_len(size).unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        discover_custom_models(dir).into_iter().map(|m| m.name).collect()
+    }
+
+    #[test]
+    fn lists_dropped_in_ggml_models_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), "ggml-kb-whisper-large.bin", b"lmgg\x01\x00\x00\x00", 3 * MIB);
+        write_model(dir.path(), "ggml-kb-whisper-medium-q5_0.bin", b"GGUF\x03\x00\x00\x00", 2 * MIB);
+
+        let models = discover_custom_models(dir.path());
+        assert_eq!(models.len(), 2);
+        let large = &models[0];
+        assert_eq!(large.name, "kb-whisper-large");
+        assert_eq!(large.path, dir.path().join("ggml-kb-whisper-large.bin"));
+        assert_eq!(large.size_mb, 3);
+        assert!(matches!(large.status, ModelStatus::Available));
+        assert_eq!((large.accuracy.as_str(), large.speed.as_str()), ("High", "Slow"));
+        assert_eq!(models[1].name, "kb-whisper-medium-q5_0");
+        assert_eq!((models[1].accuracy.as_str(), models[1].speed.as_str()), ("High", "Medium"));
+    }
+
+    #[test]
+    fn skips_catalog_and_non_model_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let magic = b"lmgg\x01\x00\x00\x00";
+        write_model(dir.path(), "ggml-base.bin", magic, 2 * MIB); // catalog entry
+        write_model(dir.path(), "kb-whisper-large.bin", magic, 2 * MIB); // no ggml- prefix
+        write_model(dir.path(), "ggml-notes.txt", magic, 2 * MIB); // not .bin
+        write_model(dir.path(), "ggml-.bin", magic, 2 * MIB); // empty name
+        write_model(dir.path(), "ggml-random.bin", b"PK\x03\x04zip!", 2 * MIB); // no ggml magic
+        write_model(dir.path(), "ggml-stub.bin", magic, 4096); // too small to be a model
+        std::fs::create_dir(dir.path().join("ggml-folder.bin")).unwrap();
+        assert_eq!(names(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn missing_models_dir_lists_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(names(&dir.path().join("absent")), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn engine_discovery_includes_custom_models_and_can_select_them() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), "ggml-kb-whisper-large.bin", b"lmgg\x01\x00\x00\x00", 2 * MIB);
+        let engine = WhisperEngine::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
+
+        let models = engine.discover_models().await.unwrap();
+        let custom = models.iter().find(|m| m.name == "kb-whisper-large").expect("custom model listed");
+        assert!(matches!(custom.status, ModelStatus::Available));
+        // Catalog entries are still listed (as Missing here).
+        assert!(models.iter().any(|m| m.name == "large-v3-turbo"));
+        // The name resolves for load/delete through the engine's model map.
+        assert!(engine.available_models.read().await.contains_key("kb-whisper-large"));
     }
 }

@@ -319,6 +319,9 @@ fn discover_models_standalone() -> Result<Vec<ModelInfo>, String> {
         });
     }
 
+    // User-supplied ggml models (e.g. KB-Whisper) dropped into the same dir.
+    models.extend(crate::whisper_engine::whisper_engine::discover_custom_models(&whisper_dir));
+
     let downloaded_count = models
         .iter()
         .filter(|m| matches!(m.status, ModelStatus::Available))
@@ -1014,5 +1017,25 @@ mod cuda_reconfiguration_tests {
         assert_eq!(value["driverState"], "ready");
         assert_eq!(value["reconfigurationRequired"], true);
         assert_eq!(value["setupDownloadUrl"], "https://example.test/setup.exe");
+    }
+}
+
+#[cfg(test)]
+mod standalone_discovery_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn standalone_discovery_lists_custom_models() {
+        // Only test that sets MODELS_DIR.
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = std::fs::File::create(dir.path().join("ggml-kb-whisper-large.bin")).unwrap();
+        file.write_all(b"lmgg\x01\x00\x00\x00").unwrap();
+        file.set_len(2 * 1024 * 1024).unwrap();
+        *MODELS_DIR.lock().unwrap() = Some(dir.path().to_path_buf());
+
+        let models = discover_models_standalone().unwrap();
+        let custom = models.iter().find(|m| m.name == "kb-whisper-large").expect("custom model listed");
+        assert!(matches!(custom.status, crate::whisper_engine::ModelStatus::Available));
     }
 }
