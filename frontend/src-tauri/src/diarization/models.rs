@@ -51,9 +51,13 @@ impl DiarizationModels {
             }
         }
 
+        // Level1, not Level3: Level3's NchwcTransformer segfaults inside
+        // InferenceSession::Initialize on the segmentation model with
+        // ONNX Runtime 1.27 (nixpkgs; ort rc.10 targets 1.22). The models are
+        // small, so the skipped layout pass costs little.
         let build = |path: &Path| -> Result<Session> {
             Ok(Session::builder()?
-                .with_optimization_level(GraphOptimizationLevel::Level3)?
+                .with_optimization_level(GraphOptimizationLevel::Level1)?
                 .with_execution_providers(vec![CPUExecutionProvider::default().build()])?
                 .commit_from_file(path)?)
         };
