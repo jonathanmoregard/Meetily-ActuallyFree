@@ -40,7 +40,8 @@ Windows browser meeting window titles alongside the existing process and
 NonPackaged lease checks. Blocking scans run in `spawn_blocking`, and a monitor
 generation prevents duplicate loops after settings changes. The detector emits
 `meeting-detected` with `active_media` and `meeting-ended` after 45 seconds of
-missing signals. Labs auto-start acts only on an active Windows media lease;
+missing signals. Labs auto-start acts only on an active media signal (Windows
+lease, Linux PipeWire mic stream);
 process-only detection still prompts. The frontend stores ownership only after
 a successful start and runs the usual stop/save workflow only for an owned
 recording. Enabling Labs meeting automation also enables the existing Detection
@@ -50,9 +51,46 @@ The plan's proposal to bind the detected PID directly to per-app capture is not
 used. Browser PIDs can contain unrelated tabs, and process capture settings are
 independently selected by the user. The detector does not yet meter WASAPI
 sessions or distinguish a muted live call from an idle app with an open media
-lease. macOS and Linux have no active-media automation signal here. A detection
+lease. macOS has no active-media automation signal here. A detection
 event is not proof a meeting is underway; users should test the Labs action
 against their conferencing apps before relying on it.
+
+### Linux: PipeWire mic holders
+
+On Linux the equivalent of the Windows lease is a PipeWire capture stream.
+`linux_scan` runs `pw-dump` (5 s deadline) and `parse_pw_dump_mic_holders`
+keeps `Stream/Input/Audio` nodes, dropping sink-monitor captures
+(`stream.monitor`, `stream.capture.sink`, a `monitor` token in the node, media
+or target name) and `peak` meter streams. Each holder is attributed by
+`application.process.binary`, `application.name` and `application.process.id`,
+read from the node or, when the node carries only `client.id`, from its client.
+`pipewire.sec.pid` is not used: for pulse clients it is the pipewire-pulse
+server. Holders owned by this process (PID or `meetily` name) and ignored
+apps are skipped. A meeting-app keyword match on either name is a meeting. A
+browser holding the mic is a meeting only when an X11 window owned by the
+stream's PID or one of its ancestors (Chrome captures in a child process) has a
+meeting title per `browser_meeting_service`; the titles come from `xprop`, else
+`wmctrl -lp`, and are only read when a browser holds the mic. That function is
+shared with Windows and also recognizes Meet's in-call `Meet - abc-defg-hij`
+title. These results carry `active_media = true`, so Labs automation applies
+on Linux too; without it the user gets a prompt.
+
+When `pw-dump` is not installed, Linux falls back to the old process-name
+match. When it runs but fails, times out or prints malformed JSON, nothing is
+detected. `DetectionTracker` owns prompt/end state: on Linux a mic detection
+must persist for `START_DWELL` (10 s, re-scanned when due rather than after a
+full interval) before it prompts, so a short mic test stays silent; other
+platforms use a zero dwell and keep their previous timing. The 45 s end grace
+is unchanged.
+
+Tests: `meeting_detection::linux_mic_tests` (pw-dump/xprop/wmctrl fixtures)
+and `tracker_tests` run on every platform. The ignored
+`linux_live_tests` read the live PipeWire graph and X11 window list; on
+2026-11-20 they passed on Cinnamon/X11 with PipeWire 1.x, with no mic holder
+present. Limits: only the active tab's title is visible, so a meeting in a
+background tab is missed; Wayland-only sessions expose no window titles, so
+browsers are not detected there; Flatpak apps report a namespaced PID that
+matches no window.
 
 ## Feature 3: audio and transcript seeking
 
