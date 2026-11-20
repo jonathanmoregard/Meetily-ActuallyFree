@@ -366,8 +366,12 @@ fn browser_meeting_service(title: &str) -> Option<&'static str> {
 
 #[cfg(any(windows, target_os = "linux", test))]
 /// In a call, Meet titles its tab `Meet - abc-defg-hij` (the meeting code).
+/// The separator varies: Chrome on Linux shows an en dash (`Meet – …`).
 fn is_in_call_google_meet_title(lowercase_title: &str) -> bool {
-    let Some(rest) = lowercase_title.strip_prefix("meet - ") else {
+    let Some(rest) = ["meet - ", "meet – ", "meet — "]
+        .iter()
+        .find_map(|prefix| lowercase_title.strip_prefix(prefix))
+    else {
         return false;
     };
     let code: Vec<&str> = rest.split_whitespace().next().unwrap_or("").split('-').collect();
@@ -838,6 +842,12 @@ mod tests {
             super::browser_meeting_service("Meet - abc-defg-hij - Google Chrome"),
             Some("Google Meet")
         );
+        // Chrome on Linux shows an en dash after "Meet" (seen live, 2026-11-20).
+        assert_eq!(
+            super::browser_meeting_service("Meet – fsn-hkkv-hay - Google Chrome"),
+            Some("Google Meet")
+        );
+        assert!(super::browser_title_is_meeting("Meet — abc-defg-hij — Mozilla Firefox"));
         assert!(!super::browser_title_is_meeting("Meet the team - abc-defg - Chromium"));
         assert!(!super::browser_title_is_meeting("Weekly notes abc-defg-hij - Firefox"));
     }
