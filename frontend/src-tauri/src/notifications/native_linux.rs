@@ -76,6 +76,7 @@ pub fn show_with_actions<R: tauri::Runtime>(
                     log::info!("Meeting prompt closed without starting ({action})");
                     return;
                 }
+                log::info!("Meeting prompt: Start recording pressed");
                 use tauri::{Emitter, Manager};
                 // Bring the app forward, then ask the frontend to start.
                 if let Some(win) = app.get_webview_window("main") {
