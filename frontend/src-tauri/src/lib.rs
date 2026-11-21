@@ -495,21 +495,6 @@ pub fn run() {
             onnx_runtime::initialize(_app.handle());
             log::info!("Application setup complete");
 
-            // On Linux the main window came up without _NET_WM_ICON, so window
-            // lists that do not match a .desktop file (e.g. `nix run`) showed
-            // no icon. Set it explicitly from the bundled app icon.
-            #[cfg(target_os = "linux")]
-            {
-                use tauri::Manager;
-                if let (Some(window), Some(icon)) =
-                    (_app.get_webview_window("main"), _app.default_window_icon().cloned())
-                {
-                    if let Err(e) = window.set_icon(icon) {
-                        log::warn!("Could not set the main window icon: {e}");
-                    }
-                }
-            }
-
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);
