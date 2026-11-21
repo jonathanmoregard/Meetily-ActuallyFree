@@ -1260,8 +1260,9 @@ mod tracker_tests {
 /// platforms keep their existing immediate prompt.
 const START_DWELL: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(target_os = "linux") { 10 } else { 0 });
-/// How long a meeting must stay undetected before `meeting-ended`.
-const END_GRACE: std::time::Duration = std::time::Duration::from_secs(45);
+/// How long a meeting must stay undetected before `meeting-ended`. Checked
+/// once per detection interval, so the stop lands within one interval after.
+const END_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Start (or restart) the background monitor with the given settings.
 fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
