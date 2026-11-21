@@ -59,14 +59,6 @@ pub fn encode_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     wav
 }
 
-/// The `language` form field: none when Meetily's language is automatic.
-fn request_language(language: Option<&str>) -> Option<&str> {
-    match language.map(str::trim) {
-        None | Some("") | Some("auto") | Some("auto-translate") => None,
-        Some(language) => Some(language),
-    }
-}
-
 /// The transcript text of a reply, or why there is none.
 fn parse_reply(status: reqwest::StatusCode, body: &str) -> Result<String, TranscriptionError> {
     let json = serde_json::from_str::<serde_json::Value>(body).ok();
@@ -115,7 +107,10 @@ impl TranscriptionProvider for OpenAiCompatibleProvider {
     async fn transcribe(
         &self,
         audio: Vec<f32>,
-        language: Option<String>,
+        // Not forwarded: the server detects each chunk's language, which is
+        // what makes per-chunk sv/en routing work. Meetily's setting defaults
+        // to the OS locale and would pin every chunk to one language.
+        _language: Option<String>,
         vocabulary: Option<&str>,
     ) -> std::result::Result<TranscriptResult, TranscriptionError> {
         let failed = |message: String| {
@@ -131,9 +126,6 @@ impl TranscriptionProvider for OpenAiCompatibleProvider {
         let mut form = reqwest::multipart::Form::new()
             .part("file", file)
             .text("response_format", "json");
-        if let Some(language) = request_language(language.as_deref()) {
-            form = form.text("language", language.to_string());
-        }
         if let Some(prompt) = vocabulary.map(str::trim).filter(|prompt| !prompt.is_empty()) {
             form = form.text("prompt", prompt.to_string());
         }
@@ -226,16 +218,6 @@ mod tests {
     }
 
     #[test]
-    fn automatic_languages_send_no_language_field() {
-        assert_eq!(request_language(None), None);
-        assert_eq!(request_language(Some("")), None);
-        assert_eq!(request_language(Some("auto")), None);
-        assert_eq!(request_language(Some("auto-translate")), None);
-        assert_eq!(request_language(Some("sv")), Some("sv"));
-        assert_eq!(request_language(Some("en")), Some("en"));
-    }
-
-    #[test]
     fn endpoint_must_be_an_http_url() {
         assert_eq!(parse_endpoint(" ").unwrap().as_str(), DEFAULT_ENDPOINT);
         assert_eq!(
@@ -323,7 +305,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transcribe_posts_wav_language_and_prompt() {
+    async fn transcribe_posts_wav_and_prompt_but_never_a_language() {
         let (url, server) = serve_once("200 OK", r#"{"text":"hej"}"#).await;
         let provider = OpenAiCompatibleProvider::new(&url).unwrap();
         let result = provider
@@ -337,7 +319,9 @@ mod tests {
         let request = String::from_utf8_lossy(&server.await.unwrap()).into_owned();
         assert!(request.starts_with("POST /v1/audio/transcriptions "), "{request}");
         assert!(request.to_ascii_lowercase().contains("content-type: multipart/form-data"));
-        assert_eq!(form_field(&request, "language").as_deref(), Some("sv"));
+        // The server detects the language per chunk (the point of routing
+        // mixed sv/en speech); Meetily's own setting is not forwarded.
+        assert_eq!(form_field(&request, "language"), None);
         assert_eq!(form_field(&request, "prompt").as_deref(), Some("Meetily, Klaffat"));
         assert_eq!(form_field(&request, "response_format").as_deref(), Some("json"));
         let file = request.find("name=\"file\"; filename=\"audio.wav\"").expect("file part");
