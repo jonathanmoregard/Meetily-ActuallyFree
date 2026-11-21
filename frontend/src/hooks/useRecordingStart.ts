@@ -15,6 +15,7 @@ import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
 import { toast } from 'sonner';
 import { describeStartError } from '@/lib/recording-start-errors';
+import { usesLocalModel } from '@/lib/transcription-provider';
 
 interface UseRecordingStartReturn {
   handleRecordingStart: () => Promise<void>;
@@ -66,6 +67,8 @@ export function useRecordingStart(
       return false;
     }
     const provider = (transcriptModelConfig?.provider || 'parakeet').toLowerCase();
+    // A transcription server has no local model to download or load.
+    if (!usesLocalModel(provider)) return true;
     const preferParakeet = provider === 'parakeet' || provider.includes('parakeet');
 
     try {

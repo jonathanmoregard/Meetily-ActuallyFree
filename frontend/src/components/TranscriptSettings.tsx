@@ -3,10 +3,11 @@ import { Spinner } from '@/components/ui/spinner';
 import { invoke } from '@tauri-apps/api/core';
 import { OPTIONAL_MODEL_PREFERENCES_CHANGED } from '@/lib/optional-model-activation';
 import { useOptionalModelDownloads } from '@/contexts/OptionalModelDownloadsContext';
-import { BookOpen, Check, CheckCircle2, ChevronDown, Clock3, Languages, Radio, Zap } from 'lucide-react';
+import { BookOpen, Check, CheckCircle2, ChevronDown, Clock3, Languages, Radio, Server, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import { Textarea } from './ui/textarea';
 import { Button } from './ui/button';
+import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Switch } from './ui/switch';
 import { RecordingPreferences } from './RecordingSettings';
@@ -15,9 +16,10 @@ import { ParakeetModelManager } from './ParakeetModelManager';
 import type { RawModelInfo } from '@/hooks/useTranscriptionModels';
 import { isVisibleParakeetModel } from '@/lib/parakeet';
 import { useLabs } from '@/hooks/useLabs';
+import { DEFAULT_TRANSCRIPTION_SERVER_URL, parseTranscriptionServerUrl } from '@/lib/transcription-provider';
 
 export interface TranscriptModelProps {
-    provider: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
+    provider: 'localWhisper' | 'parakeet' | 'openaiCompatible' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
     model: string;
     apiKey?: string | null;
 }
@@ -56,6 +58,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const [whisperManagerOpen, setWhisperManagerOpen] = useState(false);
     const [installedModels, setInstalledModels] = useState<InstalledModel[]>([]);
     const [isSavingLive, setIsSavingLive] = useState(false);
+    const [serverUrl, setServerUrl] = useState(transcriptModelConfig.provider === 'openaiCompatible' ? transcriptModelConfig.model : DEFAULT_TRANSCRIPTION_SERVER_URL);
     const [postCallConfig, setPostCallConfig] = useState<PostCallTranscriptConfig>(DEFAULT_POST_CALL_CONFIG);
     const [isLoadingPostCall, setIsLoadingPostCall] = useState(true);
     const [isSavingPostCall, setIsSavingPostCall] = useState(false);
@@ -131,6 +134,10 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
         setUiProvider(transcriptModelConfig.provider);
     }, [transcriptModelConfig.provider]);
 
+    useEffect(() => {
+        if (transcriptModelConfig.provider === 'openaiCompatible') setServerUrl(transcriptModelConfig.model);
+    }, [transcriptModelConfig.provider, transcriptModelConfig.model]);
+
     // Setup downloads can finish while this Settings page remains mounted.
     // Refresh installed choices as well as the preference-change subscription.
     useEffect(() => {
@@ -173,7 +180,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
             });
     }, []);
 
-    const saveLiveConfig = async (provider: 'localWhisper' | 'parakeet', model: string): Promise<boolean> => {
+    const saveLiveConfig = async (provider: 'localWhisper' | 'parakeet' | 'openaiCompatible', model: string): Promise<boolean> => {
         if (liveSaveInFlightRef.current) return false;
         liveSaveInFlightRef.current = true;
         setIsSavingLive(true);
@@ -257,6 +264,19 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
         if (!saved) return false;
         return true;
     };
+
+    const selectTranscriptionServer = () => {
+        if (isSavingLive) return;
+        const url = parseTranscriptionServerUrl(serverUrl);
+        if (!url) {
+            toast.error('Enter the transcription server URL', {
+                description: `An http or https URL, for example ${DEFAULT_TRANSCRIPTION_SERVER_URL}`,
+            });
+            return;
+        }
+        void saveLiveConfig('openaiCompatible', url);
+    };
+    const serverUrlSaved = uiProvider === 'openaiCompatible' && serverUrl.trim() === transcriptModelConfig.model;
 
     const handleParakeetModelSelect = async (modelName: string) => {
         if (!modelName) return;
@@ -438,6 +458,58 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                             Install Whisper for post-call or live use
                         </Button>
                     )}
+                </div>
+
+                <div
+                    className={`space-y-4 rounded-xl border p-4 transition-colors ${!isSavingLive ? 'cursor-pointer hover:border-[var(--af-accent)]' : ''} ${uiProvider === 'openaiCompatible'
+                    ? 'border-[var(--af-accent)] bg-[var(--af-accent-soft)] ring-1 ring-af-accent/50'
+                    : 'border-[var(--af-border-strong)] bg-[var(--af-panel-2)]'}`}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={uiProvider === 'openaiCompatible'}
+                    onClick={selectTranscriptionServer}
+                    onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            selectTranscriptionServer();
+                        }
+                    }}
+                >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="flex min-w-0 items-start gap-3">
+                            <Server className="mt-0.5 h-5 w-5 shrink-0 text-af-accent" />
+                            <div>
+                                <h4 className="font-semibold">Local transcription server</h4>
+                                <p className="mt-1 text-sm text-[var(--af-text-2)]">
+                                    OpenAI-compatible endpoint, e.g. a local whisper router
+                                </p>
+                            </div>
+                        </div>
+                        {serverUrlSaved ? (
+                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-af-accent/40 bg-af-accent/10 px-2.5 py-1 text-xs font-medium text-af-accent">
+                                <CheckCircle2 className="h-3.5 w-3.5" /> Selected for live
+                            </span>
+                        ) : (
+                            <span className="rounded-full border border-[var(--af-border-strong)] px-2.5 py-1 text-xs font-medium text-[var(--af-text-2)]">
+                                {uiProvider === 'openaiCompatible' ? 'Click to save URL' : 'Click to select'}
+                            </span>
+                        )}
+                    </div>
+                    <div onClick={(event) => event.stopPropagation()} onKeyDown={(event) => {
+                        event.stopPropagation();
+                        if (event.key === 'Enter') selectTranscriptionServer();
+                    }}>
+                        <Label htmlFor="transcription-server-url" className="sr-only">Transcription server URL</Label>
+                        <Input
+                            id="transcription-server-url"
+                            type="url"
+                            value={serverUrl}
+                            onChange={(event) => setServerUrl(event.target.value)}
+                            placeholder={DEFAULT_TRANSCRIPTION_SERVER_URL}
+                            disabled={isSavingLive}
+                            spellCheck={false}
+                        />
+                    </div>
                 </div>
 
                 {/* Faster Transcription Toggle */}

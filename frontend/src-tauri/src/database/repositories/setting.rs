@@ -269,6 +269,7 @@ impl SettingsRepository {
         let api_key_column = match provider {
             "localWhisper" => "whisperApiKey",
             "parakeet" => return Ok(None), // Parakeet doesn't need an API key
+            "openaiCompatible" => return Ok(None), // A local server; the model column holds its URL
             "deepgram" => "deepgramApiKey",
             "elevenLabs" => "elevenLabsApiKey",
             "groq" => "groqApiKey",
@@ -441,5 +442,23 @@ impl SettingsRepository {
         .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsRepository;
+
+    #[tokio::test]
+    async fn openai_compatible_transcription_has_no_api_key() {
+        // api_get_transcript_config reads the key for the saved provider; an
+        // error there makes recording fall back to Parakeet.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let key = SettingsRepository::get_transcript_api_key(&pool, "openaiCompatible").await;
+        assert!(matches!(key, Ok(None)), "{key:?}");
     }
 }

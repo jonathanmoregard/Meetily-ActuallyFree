@@ -51,7 +51,8 @@ impl TranscriptionEngine {
 // MODEL VALIDATION AND INITIALIZATION
 // ============================================================================
 
-/// Validate that transcription models (Whisper or Parakeet) are ready before starting recording
+/// Validate that transcription models (Whisper or Parakeet) are ready before starting recording,
+/// or that the configured transcription server URL is usable
 pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     // Check transcript configuration to determine which engine to validate
     let config = match crate::api::api::api_get_transcript_config(
@@ -135,10 +136,17 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                 }
             }
         }
+        "openaiCompatible" => {
+            // Offline check only: whether the server answers shows per segment.
+            info!("🔍 Validating transcription server URL '{}'...", config.model);
+            super::openai_compatible_provider::parse_endpoint(&config.model).map(|url| {
+                info!("✅ Live transcription will use the server at {}", url);
+            })
+        }
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
             Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper' or 'parakeet'.",
+                "Provider '{}' is not supported for local transcription. Please select 'localWhisper', 'parakeet' or 'openaiCompatible'.",
                 other
             ))
         }
@@ -211,6 +219,11 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                     Err("Parakeet engine not initialized. This should not happen after validation.".to_string())
                 }
             }
+        }
+        "openaiCompatible" => {
+            info!("🌐 Using the transcription server at {}", config.model);
+            let provider = super::openai_compatible_provider::OpenAiCompatibleProvider::new(&config.model)?;
+            Ok(TranscriptionEngine::Provider(Arc::new(provider)))
         }
         "localWhisper" | _ => {
             info!("🎤 Initializing Whisper transcription engine");
