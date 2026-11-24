@@ -289,6 +289,20 @@ pub fn default_source_description() -> Result<Option<String>> {
     // introspection call: it's rare (startup of a recording) and keeps the code
     // straightforward.
     let sources = list_sources()?;
+    // PULSE_SOURCE is libpulse's per-client default source. The app opens its
+    // mic by explicit name, which bypasses it, so honour it here — while that
+    // source exists (e.g. a launcher's echo-cancelled mic); otherwise the
+    // server default.
+    let default_name = match std::env::var("PULSE_SOURCE") {
+        Ok(name) if sources.iter().any(|s| s.source_name == name) => {
+            info!(
+                "🎤 pulse_linux::default_source_description: using PULSE_SOURCE '{}'",
+                name
+            );
+            name
+        }
+        _ => default_name,
+    };
     let default_source = sources.iter().find(|s| s.source_name == default_name);
 
     if let Some(source) = default_source {
