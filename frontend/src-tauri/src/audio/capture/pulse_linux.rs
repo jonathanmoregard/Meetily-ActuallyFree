@@ -289,14 +289,14 @@ pub fn default_source_description() -> Result<Option<String>> {
     // introspection call: it's rare (startup of a recording) and keeps the code
     // straightforward.
     let sources = list_sources()?;
-    // PULSE_SOURCE is libpulse's per-client default source. The app opens its
-    // mic by explicit name, which bypasses it, so honour it here — while that
-    // source exists (e.g. a launcher's echo-cancelled mic); otherwise the
-    // server default.
-    let default_name = match std::env::var("PULSE_SOURCE") {
+    // MEETILY_PULSE_SOURCE names the source to treat as the default mic while
+    // it exists (e.g. a launcher's echo-cancelled mic); otherwise the server
+    // default. Not libpulse's PULSE_SOURCE: every process the app starts (a
+    // browser opened from a link) would inherit that as its own default mic.
+    let default_name = match std::env::var("MEETILY_PULSE_SOURCE") {
         Ok(name) if sources.iter().any(|s| s.source_name == name) => {
             info!(
-                "🎤 pulse_linux::default_source_description: using PULSE_SOURCE '{}'",
+                "🎤 pulse_linux::default_source_description: using MEETILY_PULSE_SOURCE '{}'",
                 name
             );
             name
