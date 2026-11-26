@@ -49,7 +49,8 @@ interface RetranscriptionError {
 }
 
 interface ModelChoice {
-  provider: 'whisper' | 'parakeet';
+  // openaiCompatible: the live transcription server; `name` is its URL.
+  provider: 'whisper' | 'parakeet' | 'openaiCompatible';
   name: string;
 }
 
@@ -62,6 +63,12 @@ async function resolveEnhancementModel(
   configuredProvider?: string,
   configuredModel?: string,
 ): Promise<ModelChoice> {
+  // Live transcription through a server (e.g. a local whisper router that
+  // picks Swedish or English per segment): enhance through the same server
+  // rather than a local model that cannot be told the language.
+  if (configuredProvider === 'openaiCompatible') {
+    return { provider: 'openaiCompatible', name: configuredModel ?? '' };
+  }
   const [whisperModels, parakeetModels] = await Promise.all([
     invoke<RawModelInfo[]>('whisper_get_available_models').catch(() => []),
     invoke<RawModelInfo[]>('parakeet_get_available_models').catch(() => []),
@@ -299,7 +306,7 @@ export function PostCallProcessingWorker({
     await runRetranscription({
       meetingId,
       meetingFolderPath,
-      language: model.provider === 'parakeet' || selectedLanguage === 'auto'
+      language: model.provider !== 'whisper' || selectedLanguage === 'auto'
         ? null
         : selectedLanguage || null,
       model,

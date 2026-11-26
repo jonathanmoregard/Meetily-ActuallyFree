@@ -10,6 +10,11 @@ use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
 use crate::whisper_engine::WhisperEngine;
+use super::transcription::{OpenAiCompatibleProvider, TranscriptionProvider};
+
+/// `provider` for the live transcription server (the saved transcript
+/// config's name for it): segments go to its URL, given as `model`.
+const OPENAI_COMPATIBLE_PROVIDER: &str = "openaiCompatible";
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use log::{debug, error, info, warn};
@@ -109,6 +114,7 @@ async fn start_retranscription<R: Runtime>(
     vocabulary: Option<String>,
 ) -> Result<RetranscriptionResult> {
     let use_parakeet = provider.as_deref() == Some("parakeet");
+    let use_server = provider.as_deref() == Some(OPENAI_COMPATIBLE_PROVIDER);
     let batch_lease = super::common::acquire_stt_batch_lease().await;
     let result = run_retranscription(
         app.clone(),
@@ -122,8 +128,11 @@ async fn start_retranscription<R: Runtime>(
     .await;
     drop(batch_lease);
 
-    // Unload the engine after the batch job (success, failure, or cancellation)
-    super::common::unload_engine_after_batch(use_parakeet).await;
+    // Unload the engine after the batch job (success, failure, or cancellation).
+    // A transcription server holds no model in this process.
+    if !use_server {
+        super::common::unload_engine_after_batch(use_parakeet).await;
+    }
 
     // Guard will automatically clear flag on drop
     // No need for manual: RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -273,6 +282,9 @@ async fn run_retranscription<R: Runtime>(
 
     // Determine which provider to use (default to whisper)
     let use_parakeet = provider.as_deref() == Some("parakeet");
+    // The live transcription server (e.g. a local whisper router): `model`
+    // is its URL, and it picks each segment's language itself.
+    let use_server = provider.as_deref() == Some(OPENAI_COMPATIBLE_PROVIDER);
 
     info!(
         "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}",
@@ -401,7 +413,15 @@ async fn run_retranscription<R: Runtime>(
     emit_progress(&app, &meeting_id, "transcribing", 25, "Loading transcription engine...");
 
     // Initialize the appropriate engine once (not per-segment)
-    let whisper_engine = if !use_parakeet {
+    let server = if use_server {
+        Some(
+            OpenAiCompatibleProvider::new(model.as_deref().unwrap_or(""))
+                .map_err(|e| anyhow!(e))?,
+        )
+    } else {
+        None
+    };
+    let whisper_engine = if !use_parakeet && !use_server {
         Some(get_or_init_whisper(&app, model.as_deref()).await?)
     } else {
         None
@@ -484,7 +504,13 @@ async fn run_retranscription<R: Runtime>(
         }
 
         // Transcribe this segment
-        let (text, conf) = if use_parakeet {
+        let (text, conf) = if let Some(server) = server.as_ref() {
+            let result = server
+                .transcribe(segment.samples.clone(), language.clone(), vocabulary.as_deref())
+                .await
+                .map_err(|e| anyhow!("Transcription server failed on segment {}: {}", i, e))?;
+            (result.text, result.confidence.unwrap_or(0.9))
+        } else if use_parakeet {
             let engine = parakeet_engine.as_ref().unwrap();
             let text = engine
                 .transcribe_audio(segment.samples.clone(), vocabulary.as_deref())
