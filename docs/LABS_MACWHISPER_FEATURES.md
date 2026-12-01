@@ -39,7 +39,7 @@ used:
 Windows browser meeting window titles alongside the existing process and
 NonPackaged lease checks. Blocking scans run in `spawn_blocking`, and a monitor
 generation prevents duplicate loops after settings changes. The detector emits
-`meeting-detected` with `active_media` and `meeting-ended` after 45 seconds of
+`meeting-detected` with `active_media` and `meeting-ended` after 10 seconds of
 missing signals. Labs auto-start acts only on an active media signal (Windows
 lease, Linux PipeWire mic stream);
 process-only detection still prompts. The frontend stores ownership only after
@@ -80,8 +80,9 @@ match. When it runs but fails, times out or prints malformed JSON, nothing is
 detected. `DetectionTracker` owns prompt/end state: on Linux a mic detection
 must persist for `START_DWELL` (10 s, re-scanned when due rather than after a
 full interval) before it prompts, so a short mic test stays silent; other
-platforms use a zero dwell and keep their previous timing. The 45 s end grace
-is unchanged.
+platforms use a zero dwell and keep their previous timing. The end grace is 10 s
+on every platform (was 45 s; pinned by
+`production_grace_ends_a_call_ten_seconds_after_it_goes`).
 
 Tests: `meeting_detection::linux_mic_tests` (pw-dump/xprop/wmctrl fixtures)
 and `tracker_tests` run on every platform. The ignored
