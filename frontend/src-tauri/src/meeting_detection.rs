@@ -619,7 +619,10 @@ fn parse_wmctrl_windows(out: &str) -> Vec<(u32, String)> {
 }
 
 /// Run a helper binary with a deadline; a wedged PipeWire or X server must
-/// not stall the monitor loop. `Err` only when the binary cannot be spawned.
+/// not stall the monitor loop. The deadline covers both the output and the
+/// exit: a helper still running at the deadline is killed and reaped, even
+/// one that has already closed its stdout. `Err` only when the binary cannot
+/// be spawned.
 #[cfg(target_os = "linux")]
 fn run_with_timeout(
     program: &str,
@@ -642,11 +645,22 @@ fn run_with_timeout(
         let _ = stdout.read_to_end(&mut buf);
         let _ = tx.send(buf);
     });
+    let deadline = std::time::Instant::now() + timeout;
     let output = rx.recv_timeout(timeout).ok();
-    if output.is_none() {
-        let _ = child.kill();
-    }
-    let status = child.wait().ok();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if output.is_some() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Past the deadline (or no output by then): kill and reap.
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
     Ok(match (output, status) {
         (Some(buf), Some(status)) if status.success() => Some(String::from_utf8_lossy(&buf).into_owned()),
         _ => None,
@@ -1142,6 +1156,36 @@ mod linux_mic_tests {
             parse_wmctrl_windows(out),
             vec![(4242, "Meet - abc-defg-hij — Mozilla Firefox".to_string())]
         );
+    }
+}
+
+/// The helper deadline, against `sh` standing in for pw-dump/xprop/wmctrl.
+#[cfg(all(test, target_os = "linux"))]
+mod helper_timeout_tests {
+    use super::run_with_timeout;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn helper_output_is_returned() {
+        let out = run_with_timeout("sh", &["-c", "echo hello"], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.as_deref(), Some("hello\n"));
+    }
+
+    #[test]
+    fn helper_that_closes_stdout_then_stalls_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let out = run_with_timeout("sh", &["-c", "exec >&-; exec sleep 30"], Duration::from_millis(500)).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(out, None, "a helper that never exits gives no result");
+        assert!(elapsed < Duration::from_secs(5), "returned after {elapsed:?}");
+    }
+
+    #[test]
+    fn helper_that_holds_stdout_open_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let out = run_with_timeout("sh", &["-c", "exec sleep 30"], Duration::from_millis(500)).unwrap();
+        assert_eq!(out, None);
+        assert!(started.elapsed() < Duration::from_secs(5), "returned after {:?}", started.elapsed());
     }
 }
 
