@@ -156,14 +156,62 @@ fn is_self_process(name: &str) -> bool {
     n.contains("meetily") || n.contains("meetily-actually")
 }
 
-/// Scan the process list once and, if a (non-ignored) meeting app is present,
-/// return `(friendly_name, process_name)`.
+/// What a scan saw of a meeting app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Evidence {
+    /// Its process is running; this platform gave no mic/camera signal.
+    Process,
+    /// It holds a mic stream that is not capturing (PipeWire `idle` or
+    /// `suspended`): Chrome's Meet stream goes idle while the user is muted.
+    /// Keeps a call already detected alive, never starts one.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    MicIdle,
+    /// It is capturing from the mic or camera.
+    MicActive,
+}
+
+/// One meeting app seen by a scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Detection {
+    /// Friendly name, e.g. "Zoom".
+    app: String,
+    /// Raw process name that matched, e.g. "zoom.exe".
+    process: String,
+    evidence: Evidence,
+}
+
+impl Detection {
+    fn new(app: impl Into<String>, process: impl Into<String>, evidence: Evidence) -> Self {
+        Self { app: app.into(), process: process.into(), evidence }
+    }
+
+    /// Backed by the mic/camera rather than only a running process.
+    fn active_media(&self) -> bool {
+        self.evidence != Evidence::Process
+    }
+
+    /// Same call: the same app in the same process, whatever the evidence.
+    fn same_call(&self, other: &Detection) -> bool {
+        self.app == other.app && self.process == other.process
+    }
+}
+
+/// Add `detection` to `found`, once per call, keeping the strongest evidence.
+fn push_detection(found: &mut Vec<Detection>, detection: Detection) {
+    match found.iter_mut().find(|d| d.same_call(&detection)) {
+        Some(existing) => existing.evidence = existing.evidence.max(detection.evidence),
+        None => found.push(detection),
+    }
+}
+
+/// Scan the process list once and return every (non-ignored) meeting app
+/// present, one entry per call.
 ///
 /// On Windows, when CapabilityAccessManager reports mic/camera holders, we only
 /// alert if a *known* meeting app is among them. We never invent a name from a
 /// random exe (that produced the nonsense "Meetily meeting detected" toast when
 /// this app itself held the mic).
-fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String, String, bool)> {
+fn scan_for_meeting_apps(settings: &MeetingDetectionSettings) -> Vec<Detection> {
     use sysinfo::System;
 
     let mut sys = System::new_all();
@@ -211,6 +259,8 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String, 
             .any(|m| m == name || m.contains(stem) || stem.contains(m.trim_end_matches(".exe")))
     };
 
+    let mut found = Vec::new();
+
     // 1) Known meeting app that is actively using mic/camera (best signal).
     if !media_in_use.is_empty() {
         for process in sys.processes().values() {
@@ -220,22 +270,17 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String, 
             }
             #[cfg(windows)]
             if is_browser(&name) && browser_meeting_pids.contains(&process.pid().as_u32()) {
-                return Some(("Browser meeting".into(), name, true));
+                push_detection(&mut found, Detection::new("Browser meeting", name, Evidence::MicActive));
+                continue;
             }
-            for keyword in &settings.meeting_apps {
-                let kw = keyword.trim().to_lowercase();
-                if kw.is_empty() {
-                    continue;
-                }
-                if process_matches_keyword(&name, &kw) {
-                    return Some((friendly_name(&kw), name, true));
-                }
+            if let Some(kw) = matching_keyword(&settings.meeting_apps, &name) {
+                push_detection(&mut found, Detection::new(friendly_name(&kw), name, Evidence::MicActive));
             }
         }
         // CAM has holders but none are known meeting apps (e.g. only Meetily or
         // a browser). Do not fall through to process-only — that re-fires on idle
         // Zoom/Teams sitting in the tray.
-        return None;
+        return found;
     }
 
     // 2) No CAM signal: process-name match only (macOS/Linux / older Windows).
@@ -244,17 +289,20 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String, 
         if is_skipped(&name) {
             continue;
         }
-        for keyword in &settings.meeting_apps {
-            let kw = keyword.trim().to_lowercase();
-            if kw.is_empty() {
-                continue;
-            }
-            if process_matches_keyword(&name, &kw) {
-                return Some((friendly_name(&kw), name, false));
-            }
+        if let Some(kw) = matching_keyword(&settings.meeting_apps, &name) {
+            push_detection(&mut found, Detection::new(friendly_name(&kw), name, Evidence::Process));
         }
     }
-    None
+    found
+}
+
+/// The first configured meeting-app keyword (trimmed, lower-cased) that
+/// `process_name` matches.
+fn matching_keyword(meeting_apps: &[String], process_name: &str) -> Option<String> {
+    meeting_apps
+        .iter()
+        .map(|keyword| keyword.trim().to_lowercase())
+        .find(|kw| !kw.is_empty() && process_matches_keyword(process_name, kw))
 }
 
 /// Windows: executables currently holding microphone or webcam via
@@ -402,6 +450,16 @@ struct MicHolder {
     app_name: String,
     /// `application.process.id` of the stream, else of its client.
     pid: Option<u32>,
+    /// The stream node is `running` (capturing). Other states (`idle`,
+    /// `suspended`, …) mean the stream is held but not capturing.
+    capturing: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl MicHolder {
+    fn evidence(&self) -> Evidence {
+        if self.capturing { Evidence::MicActive } else { Evidence::MicIdle }
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -468,7 +526,8 @@ fn parse_pw_dump_mic_holders(json: &str) -> Option<Vec<MicHolder>> {
         {
             continue;
         }
-        if object.get("info").and_then(|i| i.get("state")).and_then(|s| s.as_str()) == Some("error") {
+        let state = object.get("info").and_then(|i| i.get("state")).and_then(|s| s.as_str());
+        if state == Some("error") {
             continue;
         }
         let client = json_prop_str(&props, "client.id")
@@ -488,25 +547,27 @@ fn parse_pw_dump_mic_holders(json: &str) -> Option<Vec<MicHolder>> {
             binary: lookup("application.process.binary"),
             app_name: lookup("application.name"),
             pid,
+            capturing: state == Some("running"),
         });
     }
     Some(holders)
 }
 
 #[cfg(any(target_os = "linux", test))]
-/// Meeting detection from a `pw-dump` snapshot.
+/// Meeting detection from a `pw-dump` snapshot: every call holding the mic,
+/// empty when none does or the snapshot does not parse.
 ///
 /// `parent_of` walks the process tree (Chrome captures in a child process of
 /// the window owner); `window_titles` lists `(pid, title)` of visible windows
 /// and is only called when a browser holds the mic.
-fn linux_mic_meeting(
+fn linux_mic_meetings(
     pw_dump_json: &str,
     settings: &MeetingDetectionSettings,
     self_pid: u32,
     parent_of: &dyn Fn(u32) -> Option<u32>,
     window_titles: &mut dyn FnMut() -> Vec<(u32, String)>,
-) -> Option<(String, String, bool)> {
-    let holders = parse_pw_dump_mic_holders(pw_dump_json)?;
+) -> Vec<Detection> {
+    let Some(holders) = parse_pw_dump_mic_holders(pw_dump_json) else { return Vec::new() };
     let ignored: Vec<String> = settings
         .ignored_apps
         .iter()
@@ -532,24 +593,18 @@ fn linux_mic_meeting(
         .collect();
     let process_name = |h: &MicHolder| if h.binary.is_empty() { h.app_name.clone() } else { h.binary.clone() };
 
+    let mut found = Vec::new();
+    let mut browsers: Vec<&MicHolder> = Vec::new();
     for holder in &candidates {
-        for kw in &keywords {
-            if process_matches_keyword(&holder.binary, kw) || process_matches_keyword(&holder.app_name, kw) {
-                return Some((friendly_name(kw), process_name(holder), true));
-            }
+        let matches = |kw: &str| process_matches_keyword(&holder.binary, kw) || process_matches_keyword(&holder.app_name, kw);
+        if let Some(kw) = keywords.iter().find(|kw| matches(kw)) {
+            push_detection(&mut found, Detection::new(friendly_name(kw), process_name(holder), holder.evidence()));
+        } else if BROWSER_KEYWORDS.iter().any(|kw| matches(kw)) {
+            browsers.push(holder);
         }
     }
-
-    let browsers: Vec<&&MicHolder> = candidates
-        .iter()
-        .filter(|h| {
-            BROWSER_KEYWORDS.iter().any(|kw| {
-                process_matches_keyword(&h.binary, kw) || process_matches_keyword(&h.app_name, kw)
-            })
-        })
-        .collect();
     if browsers.is_empty() {
-        return None;
+        return found;
     }
     let windows = window_titles();
     for holder in browsers {
@@ -567,10 +622,10 @@ fn linux_mic_meeting(
             .filter(|(window_pid, _)| lineage.contains(window_pid))
             .find_map(|(_, title)| browser_meeting_service(title))
         {
-            return Some((service.to_string(), process_name(holder), true));
+            push_detection(&mut found, Detection::new(service, process_name(holder), holder.evidence()));
         }
     }
-    None
+    found
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -695,12 +750,12 @@ fn x11_window_titles() -> Vec<(u32, String)> {
 /// Linux scan: `Some(result)` when `pw-dump` ran, `None` when it is not
 /// installed (no PipeWire) so the caller falls back to process names.
 #[cfg(target_os = "linux")]
-fn linux_scan(settings: &MeetingDetectionSettings, sys: &sysinfo::System) -> Option<Option<Detection>> {
+fn linux_scan(settings: &MeetingDetectionSettings, sys: &sysinfo::System) -> Option<Vec<Detection>> {
     static WARNED: std::sync::Once = std::sync::Once::new();
     let json = match run_with_timeout("pw-dump", &[], std::time::Duration::from_secs(5)) {
         Ok(Some(json)) => json,
         // pw-dump ran but failed or timed out: no reliable signal, no prompt.
-        Ok(None) => return Some(None),
+        Ok(None) => return Some(Vec::new()),
         Err(error) => {
             WARNED.call_once(|| {
                 log::warn!("Meeting detection: pw-dump unavailable ({error}); using process names only")
@@ -713,10 +768,9 @@ fn linux_scan(settings: &MeetingDetectionSettings, sys: &sysinfo::System) -> Opt
             .and_then(|p| p.parent())
             .map(|p| p.as_u32())
     };
-    Some(linux_mic_meeting(&json, settings, std::process::id(), &parent_of, &mut x11_window_titles))
+    Some(linux_mic_meetings(&json, settings, std::process::id(), &parent_of, &mut x11_window_titles))
 }
 
-type Detection = (String, String, bool);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TrackerEvent {
@@ -727,71 +781,114 @@ enum TrackerEvent {
 /// Turns per-tick scan results into prompt/ended events.
 ///
 /// - A mic-backed detection (`active_media`) must persist for `start_dwell`
-///   before prompting, so a brief mic test stays silent.
-/// - A detected meeting ends only after `end_grace` without detection.
+///   before prompting, so a brief mic test stays silent. An idle mic stream
+///   never prompts.
+/// - Each prompted call is tracked on its own: it ends only after
+///   `end_grace` without being seen, whatever other calls are seen meanwhile,
+///   and seeing it again inside the grace restarts its timer. An idle mic
+///   stream counts as seen, so a muted call is kept.
 /// - A process-only result for the same process does not keep a mic-backed
 ///   meeting alive once the app releases the mic but stays open.
 struct DetectionTracker {
     start_dwell: std::time::Duration,
     end_grace: std::time::Duration,
-    alerted: Option<Detection>,
+    /// Calls prompted for and not yet ended.
+    alerted: Vec<AlertedCall>,
+    /// Mic calls dwelling before their prompt, with when each was first seen.
+    pending: Vec<(Detection, std::time::Instant)>,
+}
+
+struct AlertedCall {
+    detection: Detection,
+    /// Seen with mic evidence at some point, so a process-only result no
+    /// longer counts for it.
+    mic_backed: bool,
     missing_since: Option<std::time::Instant>,
-    pending: Option<(Detection, std::time::Instant)>,
 }
 
 impl DetectionTracker {
     fn new(start_dwell: std::time::Duration, end_grace: std::time::Duration) -> Self {
-        Self { start_dwell, end_grace, alerted: None, missing_since: None, pending: None }
+        Self { start_dwell, end_grace, alerted: Vec::new(), pending: Vec::new() }
     }
 
-    fn observe(&mut self, scan: Option<Detection>, now: std::time::Instant) -> Option<TrackerEvent> {
-        let scan = match (self.alerted.as_ref(), scan) {
-            (Some((_, process, true)), Some((_, candidate, false))) if process == &candidate => None,
-            (_, other) => other,
+    /// The tracker the monitor runs: `START_DWELL` and `END_GRACE`.
+    fn for_monitor() -> Self {
+        Self::new(START_DWELL, END_GRACE)
+    }
+
+    /// One scan's detections (every call seen, once each). Returns the calls
+    /// that ended, then the calls to prompt for.
+    fn observe(&mut self, scan: &[Detection], now: std::time::Instant) -> Vec<TrackerEvent> {
+        let mut events = Vec::new();
+
+        let seen = |call: &AlertedCall| {
+            scan.iter()
+                .filter(|d| d.same_call(&call.detection))
+                .map(|d| d.evidence)
+                .max()
+                .filter(|evidence| !(call.mic_backed && *evidence == Evidence::Process))
         };
-        match scan {
-            Some(detection) => {
-                self.missing_since = None;
-                if self.alerted.as_ref() == Some(&detection) {
-                    self.pending = None;
-                    return None;
-                }
-                if detection.2 && !self.start_dwell.is_zero() {
-                    let since = match &self.pending {
-                        Some((pending, since)) if pending == &detection => *since,
-                        _ => {
-                            self.pending = Some((detection, now));
-                            return None;
-                        }
-                    };
-                    if now.duration_since(since) < self.start_dwell {
-                        return None;
-                    }
-                }
-                self.pending = None;
-                self.alerted = Some(detection.clone());
-                Some(TrackerEvent::Detected(detection))
+        let end_grace = self.end_grace;
+        self.alerted.retain_mut(|call| {
+            if let Some(evidence) = seen(call) {
+                call.missing_since = None;
+                call.mic_backed |= evidence != Evidence::Process;
+                return true;
             }
-            None => {
-                self.pending = None;
-                let (app, process, _) = self.alerted.as_ref()?;
-                let since = *self.missing_since.get_or_insert(now);
-                if now.duration_since(since) < self.end_grace {
-                    return None;
-                }
-                let event = TrackerEvent::Ended { app: app.clone(), process: process.clone() };
-                self.alerted = None;
-                self.missing_since = None;
-                Some(event)
+            let since = *call.missing_since.get_or_insert(now);
+            if now.duration_since(since) < end_grace {
+                return true;
             }
+            events.push(TrackerEvent::Ended {
+                app: call.detection.app.clone(),
+                process: call.detection.process.clone(),
+            });
+            false
+        });
+
+        let mut pending = Vec::new();
+        for detection in scan {
+            // Calls already prompted for (process-only results of a mic call
+            // that ended this tick included), and idle mic streams, never prompt.
+            if detection.evidence == Evidence::MicIdle
+                || self.alerted.iter().any(|call| call.detection.same_call(detection))
+                || events.iter().any(|event| {
+                    matches!(event, TrackerEvent::Ended { app, process }
+                        if *app == detection.app && *process == detection.process)
+                })
+            {
+                continue;
+            }
+            if detection.active_media() && !self.start_dwell.is_zero() {
+                let since = self
+                    .pending
+                    .iter()
+                    .find(|(p, _)| p.same_call(detection))
+                    .map_or(now, |(_, since)| *since);
+                if now.duration_since(since) < self.start_dwell {
+                    pending.push((detection.clone(), since));
+                    continue;
+                }
+            }
+            self.alerted.push(AlertedCall {
+                detection: detection.clone(),
+                mic_backed: detection.active_media(),
+                missing_since: None,
+            });
+            events.push(TrackerEvent::Detected(detection.clone()));
         }
+        // A pending call not seen this tick starts its dwell over.
+        self.pending = pending;
+        events
     }
 
     /// Time left before a pending mic detection may prompt, so the monitor
     /// can re-scan then instead of waiting a full poll interval.
     fn dwell_remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
-        let (_, since) = self.pending.as_ref()?;
-        Some(self.start_dwell.saturating_sub(now.duration_since(*since)))
+        self.pending
+            .iter()
+            .map(|(_, since)| self.start_dwell.saturating_sub(now.duration_since(*since)))
+            .min()
     }
 }
 
@@ -872,8 +969,9 @@ mod tests {
 #[cfg(test)]
 mod linux_mic_tests {
     use super::{
-        linux_mic_meeting, parse_pw_dump_mic_holders, parse_wmctrl_windows,
-        parse_xprop_client_list, parse_xprop_window, MeetingDetectionSettings, MicHolder,
+        linux_mic_meetings, parse_pw_dump_mic_holders, parse_wmctrl_windows,
+        parse_xprop_client_list, parse_xprop_window, Detection, Evidence, MeetingDetectionSettings,
+        MicHolder,
     };
 
     const SELF_PID: u32 = 999;
@@ -898,14 +996,29 @@ mod linux_mic_tests {
         detect_with(json, windows, &no_parent, &MeetingDetectionSettings::default())
     }
 
+    /// The single call detected as `(app, process, active_media)`, if any.
     fn detect_with(
         json: &str,
         windows: Vec<(u32, String)>,
         parent_of: &dyn Fn(u32) -> Option<u32>,
         settings: &MeetingDetectionSettings,
     ) -> Option<(String, String, bool)> {
+        let found = detect_all(json, windows, parent_of, settings);
+        assert!(found.len() <= 1, "expected at most one call: {found:?}");
+        found.into_iter().next().map(|d| {
+            let active_media = d.active_media();
+            (d.app, d.process, active_media)
+        })
+    }
+
+    fn detect_all(
+        json: &str,
+        windows: Vec<(u32, String)>,
+        parent_of: &dyn Fn(u32) -> Option<u32>,
+        settings: &MeetingDetectionSettings,
+    ) -> Vec<Detection> {
         let mut titles = move || windows.clone();
-        linux_mic_meeting(json, settings, SELF_PID, parent_of, &mut titles)
+        linux_mic_meetings(json, settings, SELF_PID, parent_of, &mut titles)
     }
 
     fn zoom_dump() -> String {
@@ -1130,7 +1243,82 @@ mod linux_mic_tests {
                 binary: "slack".to_string(),
                 app_name: "slack".to_string(),
                 pid: Some(60606),
+                capturing: true,
             }])
+        );
+    }
+
+    fn with_state(stream: serde_json::Value, state: &str) -> serde_json::Value {
+        let mut stream = stream;
+        stream["info"]["state"] = serde_json::json!(state);
+        stream
+    }
+
+    fn zoom_stream() -> serde_json::Value {
+        stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "ZOOM VoiceEngine",
+            "application.name": "ZOOM VoiceEngine",
+            "application.process.binary": "zoom",
+            "application.process.id": 31337
+        }))
+    }
+
+    #[test]
+    fn idle_or_suspended_stream_is_held_but_not_capturing() {
+        let settings = MeetingDetectionSettings::default();
+        for state in ["idle", "suspended"] {
+            let json = dump(vec![with_state(zoom_stream(), state)]);
+            assert_eq!(
+                detect_all(&json, vec![], &no_parent, &settings),
+                vec![Detection::new("Zoom", "zoom", Evidence::MicIdle)],
+                "{state}"
+            );
+        }
+        let running = dump(vec![zoom_stream()]);
+        assert_eq!(
+            detect_all(&running, vec![], &no_parent, &settings),
+            vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]
+        );
+    }
+
+    #[test]
+    fn muted_browser_meeting_is_idle_evidence() {
+        // Chrome keeps its Meet capture stream but idles it while muted.
+        let json = dump(vec![with_state(
+            stream(serde_json::json!({
+                "media.class": "Stream/Input/Audio",
+                "node.name": "Google Chrome input",
+                "application.name": "Google Chrome",
+                "application.process.binary": "chrome",
+                "application.process.id": 5000
+            })),
+            "idle",
+        )]);
+        let windows = vec![(5000, "Meet – fsn-hkkv-hay - Google Chrome".to_string())];
+        assert_eq!(
+            detect_all(&json, windows, &no_parent, &MeetingDetectionSettings::default()),
+            vec![Detection::new("Google Meet", "chrome", Evidence::MicIdle)]
+        );
+    }
+
+    #[test]
+    fn every_call_holding_the_mic_is_reported_once() {
+        let slack = stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "WEBRTC VoiceEngine",
+            "application.name": "Slack",
+            "application.process.binary": "slack",
+            "application.process.id": 60606
+        }));
+        // Two Zoom streams, one idle: one Zoom call, capturing.
+        let json = dump(vec![with_state(zoom_stream(), "idle"), zoom_stream(), slack]);
+        assert_eq!(
+            detect_all(&json, vec![], &no_parent, &MeetingDetectionSettings::default()),
+            vec![
+                Detection::new("Zoom", "zoom", Evidence::MicActive),
+                Detection::new("Slack", "slack", Evidence::MicActive),
+            ]
         );
     }
 
@@ -1215,88 +1403,186 @@ mod linux_live_tests {
 /// Start dwell and end grace, independent of the platform scan.
 #[cfg(test)]
 mod tracker_tests {
-    use super::{DetectionTracker, TrackerEvent};
+    use super::{Detection, DetectionTracker, Evidence, TrackerEvent};
     use std::time::{Duration, Instant};
 
-    fn zoom(active: bool) -> Option<(String, String, bool)> {
-        Some(("Zoom".to_string(), "zoom".to_string(), active))
+    fn zoom(evidence: Evidence) -> Detection {
+        Detection::new("Zoom", "zoom", evidence)
+    }
+
+    fn slack(evidence: Evidence) -> Detection {
+        Detection::new("Slack", "slack", evidence)
+    }
+
+    fn detected(detection: Detection) -> Vec<TrackerEvent> {
+        vec![TrackerEvent::Detected(detection)]
+    }
+
+    fn ended(app: &str, process: &str) -> TrackerEvent {
+        TrackerEvent::Ended { app: app.to_string(), process: process.to_string() }
+    }
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
     }
 
     fn tracker() -> DetectionTracker {
-        DetectionTracker::new(Duration::from_secs(10), Duration::from_secs(45))
+        DetectionTracker::new(secs(10), secs(45))
     }
+
+    use Evidence::{MicActive, MicIdle, Process};
 
     #[test]
     fn mic_detection_waits_for_the_start_dwell() {
         let t0 = Instant::now();
         let mut t = tracker();
-        assert_eq!(t.observe(zoom(true), t0), None);
-        assert_eq!(t.dwell_remaining(t0 + Duration::from_secs(4)), Some(Duration::from_secs(6)));
-        assert_eq!(t.observe(zoom(true), t0 + Duration::from_secs(9)), None);
-        assert_eq!(
-            t.observe(zoom(true), t0 + Duration::from_secs(10)),
-            Some(TrackerEvent::Detected(zoom(true).unwrap()))
-        );
-        assert_eq!(t.dwell_remaining(t0 + Duration::from_secs(10)), None);
+        assert_eq!(t.observe(&[zoom(MicActive)], t0), vec![]);
+        assert_eq!(t.dwell_remaining(t0 + secs(4)), Some(secs(6)));
+        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(9)), vec![]);
+        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(10)), detected(zoom(MicActive)));
+        assert_eq!(t.dwell_remaining(t0 + secs(10)), None);
         // Prompt once per meeting.
-        assert_eq!(t.observe(zoom(true), t0 + Duration::from_secs(25)), None);
+        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(25)), vec![]);
     }
 
     #[test]
     fn brief_mic_test_does_not_prompt() {
         let t0 = Instant::now();
         let mut t = tracker();
-        assert_eq!(t.observe(zoom(true), t0), None);
-        assert_eq!(t.observe(None, t0 + Duration::from_secs(5)), None);
+        assert_eq!(t.observe(&[zoom(MicActive)], t0), vec![]);
+        assert_eq!(t.observe(&[], t0 + secs(5)), vec![]);
         // The mic coming back restarts the dwell rather than resuming it.
-        assert_eq!(t.observe(zoom(true), t0 + Duration::from_secs(11)), None);
-        assert_eq!(t.dwell_remaining(t0 + Duration::from_secs(11)), Some(Duration::from_secs(10)));
+        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(11)), vec![]);
+        assert_eq!(t.dwell_remaining(t0 + secs(11)), Some(secs(10)));
     }
 
     #[test]
     fn process_only_detection_is_not_delayed() {
         let mut t = tracker();
-        assert_eq!(
-            t.observe(zoom(false), Instant::now()),
-            Some(TrackerEvent::Detected(zoom(false).unwrap()))
-        );
+        assert_eq!(t.observe(&[zoom(Process)], Instant::now()), detected(zoom(Process)));
     }
 
     #[test]
     fn zero_dwell_alerts_immediately() {
-        let mut t = DetectionTracker::new(Duration::ZERO, Duration::from_secs(45));
-        assert_eq!(
-            t.observe(zoom(true), Instant::now()),
-            Some(TrackerEvent::Detected(zoom(true).unwrap()))
-        );
+        let mut t = DetectionTracker::new(Duration::ZERO, secs(45));
+        assert_eq!(t.observe(&[zoom(MicActive)], Instant::now()), detected(zoom(MicActive)));
     }
 
     #[test]
     fn meeting_ends_only_after_the_grace_period() {
         let t0 = Instant::now();
-        let mut t = DetectionTracker::new(Duration::ZERO, Duration::from_secs(45));
-        t.observe(zoom(true), t0);
-        assert_eq!(t.observe(None, t0 + Duration::from_secs(15)), None);
+        let mut t = DetectionTracker::new(Duration::ZERO, secs(45));
+        t.observe(&[zoom(MicActive)], t0);
+        assert_eq!(t.observe(&[], t0 + secs(15)), vec![]);
         // A blip inside the grace keeps the meeting alive without re-prompting.
-        assert_eq!(t.observe(zoom(true), t0 + Duration::from_secs(30)), None);
-        assert_eq!(t.observe(None, t0 + Duration::from_secs(45)), None);
-        assert_eq!(t.observe(None, t0 + Duration::from_secs(89)), None);
-        assert_eq!(
-            t.observe(None, t0 + Duration::from_secs(90)),
-            Some(TrackerEvent::Ended { app: "Zoom".to_string(), process: "zoom".to_string() })
-        );
+        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(30)), vec![]);
+        assert_eq!(t.observe(&[], t0 + secs(45)), vec![]);
+        assert_eq!(t.observe(&[], t0 + secs(89)), vec![]);
+        assert_eq!(t.observe(&[], t0 + secs(90)), vec![ended("Zoom", "zoom")]);
     }
 
     #[test]
     fn process_only_fallback_does_not_extend_a_mic_meeting() {
         let t0 = Instant::now();
-        let mut t = DetectionTracker::new(Duration::ZERO, Duration::from_secs(45));
-        t.observe(zoom(true), t0);
-        assert_eq!(t.observe(zoom(false), t0 + Duration::from_secs(15)), None);
+        let mut t = DetectionTracker::new(Duration::ZERO, secs(45));
+        t.observe(&[zoom(MicActive)], t0);
+        assert_eq!(t.observe(&[zoom(Process)], t0 + secs(15)), vec![]);
+        assert_eq!(t.observe(&[zoom(Process)], t0 + secs(60)), vec![ended("Zoom", "zoom")]);
+    }
+
+    #[test]
+    fn idle_mic_stream_never_starts_a_call() {
+        // A stream held but not capturing (PipeWire `idle`) is no evidence
+        // of a call: no prompt, no auto-start, however long it stays.
+        let t0 = Instant::now();
+        let mut t = DetectionTracker::for_monitor();
+        for at in [0, 5, 10, 20, 60, 600] {
+            assert_eq!(t.observe(&[zoom(MicIdle)], t0 + secs(at)), vec![], "at {at} s");
+        }
+        assert_eq!(t.dwell_remaining(t0 + secs(600)), None);
+    }
+
+    #[test]
+    fn muted_call_whose_stream_goes_idle_is_kept() {
+        // Chrome's Meet stream goes idle while the user is muted; muting must
+        // not end (and so auto-stop) the call.
+        let t0 = Instant::now();
+        let mut t = DetectionTracker::for_monitor();
+        let mut events = Vec::new();
+        for at in (0..=30).step_by(5) {
+            events.extend(t.observe(&[zoom(MicActive)], t0 + secs(at)));
+        }
+        assert_eq!(events, detected(zoom(MicActive)));
+        for at in (35..=600).step_by(5) {
+            assert_eq!(t.observe(&[zoom(MicIdle)], t0 + secs(at)), vec![], "muted, at {at} s");
+        }
+        // Unmuting is the same call: no second prompt.
+        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(605)), vec![]);
+    }
+
+    #[test]
+    fn production_grace_ends_a_call_ten_seconds_after_it_goes() {
+        // The monitor's own tracker (START_DWELL, END_GRACE), not test values.
+        let t0 = Instant::now();
+        let mut t = DetectionTracker::for_monitor();
+        let mut events = t.observe(&[zoom(MicActive)], t0);
+        let alerted = t0 + t.dwell_remaining(t0).unwrap_or_default();
+        events.extend(t.observe(&[zoom(MicActive)], alerted));
+        assert_eq!(events, detected(zoom(MicActive)));
+
+        let gone = alerted + secs(30);
+        assert_eq!(t.observe(&[], gone), vec![]);
+        assert_eq!(t.observe(&[], gone + secs(5)), vec![]);
+        assert_eq!(t.observe(&[], gone + Duration::from_millis(9_900)), vec![]);
+        assert_eq!(t.observe(&[], gone + secs(10)), vec![ended("Zoom", "zoom")]);
+    }
+
+    #[test]
+    fn another_call_does_not_cancel_the_alerted_calls_end() {
+        // Zoom ends and a Slack huddle starts: Zoom's meeting-ended must still
+        // fire, so a recording started for Zoom is stopped.
+        let t0 = Instant::now();
+        let mut t = DetectionTracker::new(secs(10), secs(10));
+        t.observe(&[zoom(MicActive)], t0);
+        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(10)), detected(zoom(MicActive)));
+
+        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(15)), vec![]);
+        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(20)), vec![]);
         assert_eq!(
-            t.observe(zoom(false), t0 + Duration::from_secs(60)),
-            Some(TrackerEvent::Ended { app: "Zoom".to_string(), process: "zoom".to_string() })
+            t.observe(&[slack(MicActive)], t0 + secs(25)),
+            vec![ended("Zoom", "zoom"), TrackerEvent::Detected(slack(MicActive))]
         );
+        // Slack is tracked on its own from here.
+        assert_eq!(t.observe(&[], t0 + secs(30)), vec![]);
+        assert_eq!(t.observe(&[], t0 + secs(40)), vec![ended("Slack", "slack")]);
+    }
+
+    #[test]
+    fn alerted_call_back_within_grace_keeps_its_call_while_another_is_seen() {
+        let t0 = Instant::now();
+        let mut t = DetectionTracker::new(Duration::ZERO, secs(10));
+        assert_eq!(t.observe(&[zoom(MicActive)], t0), detected(zoom(MicActive)));
+        // Slack shows up while Zoom drops out for a moment.
+        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(5)), detected(slack(MicActive)));
+        assert_eq!(t.observe(&[zoom(MicActive), slack(MicActive)], t0 + secs(12)), vec![]);
+        // Zoom's timer restarted at its return: 8 s later it has not ended.
+        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(14)), vec![]);
+        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(23)), vec![]);
+        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(24)), vec![ended("Zoom", "zoom")]);
+    }
+
+    #[test]
+    fn two_calls_at_once_are_both_prompted_and_kept() {
+        let t0 = Instant::now();
+        let mut t = DetectionTracker::new(Duration::ZERO, secs(10));
+        assert_eq!(t.observe(&[zoom(MicActive)], t0), detected(zoom(MicActive)));
+        assert_eq!(
+            t.observe(&[zoom(MicActive), slack(MicActive)], t0 + secs(5)),
+            detected(slack(MicActive))
+        );
+        for at in [10, 20, 60] {
+            assert_eq!(t.observe(&[slack(MicActive), zoom(MicActive)], t0 + secs(at)), vec![]);
+        }
     }
 }
 
@@ -1327,7 +1613,7 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
         log::info!("🔍 Meeting detection monitor started");
         // Prompts once per meeting rather than every tick (see DetectionTracker).
-        let mut tracker = DetectionTracker::new(START_DWELL, END_GRACE);
+        let mut tracker = DetectionTracker::for_monitor();
 
         // Give the loop a moment before the first heavy scan.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1342,29 +1628,32 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
             }
 
             let scan_settings = current.clone();
-            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_app(&scan_settings)).await {
+            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_apps(&scan_settings)).await {
                 Ok(scan) => scan,
-                Err(error) => { log::warn!("Meeting detection scan failed: {error}"); None }
+                Err(error) => { log::warn!("Meeting detection scan failed: {error}"); Vec::new() }
             };
             if MONITOR_GENERATION.load(Ordering::SeqCst) != generation { break; }
             let now = std::time::Instant::now();
-            match tracker.observe(scan, now) {
-                Some(TrackerEvent::Detected((friendly, process, active_media))) => {
-                    log::info!("🔔 Meeting app detected: {} ({})", friendly, process);
-                    let _ = app.emit(
-                        "meeting-detected",
-                        MeetingDetectedPayload {
-                            app: friendly,
-                            process,
-                            notify: current.notify,
-                            active_media,
-                        },
-                    );
+            for event in tracker.observe(&scan, now) {
+                match event {
+                    TrackerEvent::Detected(detection) => {
+                        log::info!("🔔 Meeting app detected: {} ({})", detection.app, detection.process);
+                        let active_media = detection.active_media();
+                        let _ = app.emit(
+                            "meeting-detected",
+                            MeetingDetectedPayload {
+                                app: detection.app,
+                                process: detection.process,
+                                notify: current.notify,
+                                active_media,
+                            },
+                        );
+                    }
+                    TrackerEvent::Ended { app: app_name, process } => {
+                        log::info!("Meeting app ended: {} ({})", app_name, process);
+                        let _ = app.emit("meeting-ended", MeetingEndedPayload { app: app_name, process });
+                    }
                 }
-                Some(TrackerEvent::Ended { app: app_name, process }) => {
-                    let _ = app.emit("meeting-ended", MeetingEndedPayload { app: app_name, process });
-                }
-                None => {}
             }
 
             // While a mic detection is dwelling, re-check when the dwell is due
