@@ -278,7 +278,10 @@ pub async fn parakeet_validate_model_ready_with_config<R: tauri::Runtime>(
                 log::info!(
                     "Got transcript config from API - provider: {}, model: {}",
                     config.provider,
-                    config.model
+                    crate::audio::transcription::openai_compatible_provider::loggable_model(
+                        &config.provider,
+                        &config.model
+                    )
                 );
                 if config.provider == "parakeet" && !config.model.is_empty() {
                     log::info!("Using user's configured Parakeet model: {}", config.model);

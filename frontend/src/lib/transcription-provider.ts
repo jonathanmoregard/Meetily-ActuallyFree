@@ -8,13 +8,36 @@ export function usesLocalModel(provider: string | undefined): boolean {
   return (provider || '').toLowerCase() !== OPENAI_COMPATIBLE_PROVIDER.toLowerCase();
 }
 
-/** The URL to save for a transcription server, or null when it is not an http(s) URL. */
-export function parseTranscriptionServerUrl(input: string): string | null {
+export type TranscriptionServerUrl = { ok: true; url: string } | { ok: false; error: string };
+
+/** Whether `url` names this computer: 127.0.0.0/8, ::1 or localhost. */
+function isLoopback(url: URL): boolean {
+  // URL lower-cases host names, writes IPv4 as a dotted quad and IPv6 in brackets.
+  return url.hostname === 'localhost' || url.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(url.hostname);
+}
+
+/**
+ * The URL to save for a transcription server, or why it cannot be used.
+ * Same rule as the backend's `parse_endpoint`: https, or plain http to this
+ * computer only, since each request carries meeting audio and the vocabulary.
+ */
+export function parseTranscriptionServerUrl(input: string): TranscriptionServerUrl {
   const trimmed = input.trim();
+  let url: URL;
   try {
-    const url = new URL(trimmed);
-    return url.protocol === 'http:' || url.protocol === 'https:' ? trimmed : null;
+    url = new URL(trimmed);
   } catch {
-    return null;
+    return { ok: false, error: `Enter an http or https URL, for example ${DEFAULT_TRANSCRIPTION_SERVER_URL}` };
   }
+  if (url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback(url))) {
+    return { ok: true, url: trimmed };
+  }
+  if (url.protocol === 'http:') {
+    return {
+      ok: false,
+      error: 'Use https for a server on another computer: plain http is only allowed for this computer '
+        + '(localhost, 127.0.0.1 or ::1), because meeting audio would otherwise cross the network unencrypted.',
+    };
+  }
+  return { ok: false, error: `Enter an http or https URL, for example ${DEFAULT_TRANSCRIPTION_SERVER_URL}` };
 }

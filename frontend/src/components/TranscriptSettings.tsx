@@ -267,14 +267,12 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
 
     const selectTranscriptionServer = () => {
         if (isSavingLive) return;
-        const url = parseTranscriptionServerUrl(serverUrl);
-        if (!url) {
-            toast.error('Enter the transcription server URL', {
-                description: `An http or https URL, for example ${DEFAULT_TRANSCRIPTION_SERVER_URL}`,
-            });
+        const parsed = parseTranscriptionServerUrl(serverUrl);
+        if (!parsed.ok) {
+            toast.error('Transcription server URL not usable', { description: parsed.error });
             return;
         }
-        void saveLiveConfig('openaiCompatible', url);
+        void saveLiveConfig('openaiCompatible', parsed.url);
     };
     const serverUrlSaved = uiProvider === 'openaiCompatible' && serverUrl.trim() === transcriptModelConfig.model;
 

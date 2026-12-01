@@ -8,6 +8,9 @@ use super::provider::{TranscriptionError, TranscriptionProvider, TranscriptResul
 use async_trait::async_trait;
 use std::time::Duration;
 
+/// The transcript config provider whose `model` is this server's URL.
+pub const OPENAI_COMPATIBLE_PROVIDER: &str = "openaiCompatible";
+
 /// Endpoint used when the saved config names none.
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8766/v1/audio/transcriptions";
 
@@ -17,22 +20,69 @@ const SAMPLE_RATE: u32 = 16_000;
 /// One segment's whole round trip; a Swedish clip is transcribed twice by the router.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The endpoint URL from the saved config (`transcript_settings.model`): an
-/// http(s) URL, or the default when empty.
-pub fn parse_endpoint(endpoint: &str) -> Result<reqwest::Url, String> {
+/// The saved endpoint (`transcript_settings.model`) as a URL, the default when
+/// empty. Parse errors name no part of the input: it may hold a credential.
+fn parse_url(endpoint: &str) -> Result<reqwest::Url, String> {
     let endpoint = match endpoint.trim() {
         "" => DEFAULT_ENDPOINT,
         endpoint => endpoint,
     };
-    let url = reqwest::Url::parse(endpoint)
-        .map_err(|e| format!("Transcription server URL '{}' is not valid: {}", endpoint, e))?;
+    reqwest::Url::parse(endpoint).map_err(|e| format!("Transcription server URL is not valid: {}", e))
+}
+
+/// Whether `url` names this computer: 127.0.0.0/8, ::1 or `localhost`.
+fn is_loopback(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// The endpoint URL from the saved config (`transcript_settings.model`), or
+/// the default when empty. Plain http only to this computer: each request
+/// carries meeting audio and the vocabulary, which must not cross a network
+/// unencrypted.
+pub fn parse_endpoint(endpoint: &str) -> Result<reqwest::Url, String> {
+    let url = parse_url(endpoint)?;
     match url.scheme() {
-        "http" | "https" => Ok(url),
+        "https" => Ok(url),
+        "http" if is_loopback(&url) => Ok(url),
+        "http" => Err(format!(
+            "Transcription server URL '{}' must use https: plain http is only allowed for this \
+             computer (localhost, 127.0.0.1 or ::1), because meeting audio would otherwise cross \
+             the network unencrypted",
+            redacted_endpoint(&url)
+        )),
         scheme => Err(format!(
             "Transcription server URL '{}' must use http or https, not '{}'",
-            endpoint, scheme
+            redacted_endpoint(&url),
+            scheme
         )),
     }
+}
+
+/// `scheme://host[:port]/path` of `url`, for logs and messages: the query,
+/// fragment and userinfo can carry credentials and are left out.
+pub fn redacted_endpoint(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{}://{}:{}{}", url.scheme(), host, port, url.path()),
+        None => format!("{}://{}{}", url.scheme(), host, url.path()),
+    }
+}
+
+/// A transcript config's `model` as it may appear in a log line: for the
+/// transcription server (whose model is its URL) the redacted URL, for every
+/// other provider the model name unchanged.
+pub fn loggable_model(provider: &str, model: &str) -> String {
+    if provider != OPENAI_COMPATIBLE_PROVIDER {
+        return model.to_string();
+    }
+    parse_url(model)
+        .map(|url| redacted_endpoint(&url))
+        .unwrap_or_else(|_| "<invalid URL>".to_string())
 }
 
 /// 16-bit PCM mono WAV of `samples`, clipped to [-1, 1].
@@ -116,7 +166,8 @@ impl TranscriptionProvider for OpenAiCompatibleProvider {
         let failed = |message: String| {
             TranscriptionError::EngineFailed(format!(
                 "transcription server {}: {}",
-                self.endpoint, message
+                redacted_endpoint(&self.endpoint),
+                message
             ))
         };
         let file = reqwest::multipart::Part::bytes(encode_wav(&audio, SAMPLE_RATE))
@@ -136,12 +187,13 @@ impl TranscriptionProvider for OpenAiCompatibleProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| failed(format!("request failed: {}", e)))?;
+            // reqwest's own message names the whole URL, query included.
+            .map_err(|e| failed(format!("request failed: {}", e.without_url())))?;
         let status = response.status();
         let body = response
             .text()
             .await
-            .map_err(|e| failed(format!("could not read the reply: {}", e)))?;
+            .map_err(|e| failed(format!("could not read the reply: {}", e.without_url())))?;
         let text = parse_reply(status, &body).map_err(|e| match e {
             TranscriptionError::EngineFailed(message) => failed(message),
             other => other,
@@ -158,8 +210,9 @@ impl TranscriptionProvider for OpenAiCompatibleProvider {
         true
     }
 
+    /// The server's URL without credentials: callers log this name.
     async fn get_current_model(&self) -> Option<String> {
-        Some(self.endpoint.to_string())
+        Some(redacted_endpoint(&self.endpoint))
     }
 
     fn provider_name(&self) -> &'static str {
@@ -226,6 +279,76 @@ mod tests {
         );
         assert!(parse_endpoint("parakeet-tdt-0.6b-v3-int8").is_err());
         assert!(parse_endpoint("ftp://127.0.0.1/x").is_err());
+    }
+
+    #[test]
+    fn plain_http_is_accepted_for_loopback_hosts() {
+        for url in [
+            "http://127.0.0.1:8766/v1/audio/transcriptions",
+            "http://127.1.2.3/v1/audio/transcriptions",
+            "http://[::1]:9000/v1/audio/transcriptions",
+            "http://localhost/v1/audio/transcriptions",
+            "http://LocalHost:9000/v1/audio/transcriptions",
+        ] {
+            assert!(parse_endpoint(url).is_ok(), "{url}: {:?}", parse_endpoint(url));
+        }
+    }
+
+    #[test]
+    fn plain_http_to_another_host_needs_https() {
+        for url in [
+            "http://192.168.1.10:8766/v1/audio/transcriptions",
+            "http://stt.example/v1/audio/transcriptions",
+            "http://localhost.stt.example/v1/audio/transcriptions",
+            "http://[2001:db8::1]/v1/audio/transcriptions",
+        ] {
+            let err = parse_endpoint(url).unwrap_err();
+            assert!(err.contains("https"), "{url}: {err}");
+            assert!(err.contains("unencrypted"), "says why: {err}");
+        }
+        assert!(parse_endpoint("https://stt.example/v1/audio/transcriptions").is_ok());
+        assert!(parse_endpoint("https://192.168.1.10:8766/v1/audio/transcriptions").is_ok());
+    }
+
+    #[test]
+    fn redacted_endpoint_keeps_only_scheme_host_port_and_path() {
+        let url = reqwest::Url::parse(
+            "https://user:pa55word@stt.example:8443/v1/audio/transcriptions?token=s3cret#frag",
+        )
+        .unwrap();
+        assert_eq!(redacted_endpoint(&url), "https://stt.example:8443/v1/audio/transcriptions");
+        let ipv6 = reqwest::Url::parse("http://[::1]:9000/v1?key=s3cret").unwrap();
+        assert_eq!(redacted_endpoint(&ipv6), "http://[::1]:9000/v1");
+    }
+
+    #[test]
+    fn loggable_model_redacts_only_the_server_url() {
+        let secret = "https://user:pa55word@stt.example/v1/audio/transcriptions?token=s3cret";
+        assert_eq!(
+            loggable_model("openaiCompatible", secret),
+            "https://stt.example/v1/audio/transcriptions"
+        );
+        // Not yet usable (plain http to another host), but still never logged whole.
+        assert_eq!(
+            loggable_model("openaiCompatible", "http://10.0.0.5/v1?token=s3cret"),
+            "http://10.0.0.5/v1"
+        );
+        assert_eq!(loggable_model("openaiCompatible", ""), DEFAULT_ENDPOINT);
+        let unparseable = loggable_model("openaiCompatible", "s3cret token");
+        assert!(!unparseable.contains("s3cret"), "{unparseable}");
+        assert_eq!(loggable_model("parakeet", "parakeet-tdt-0.6b-v3-int8"), "parakeet-tdt-0.6b-v3-int8");
+    }
+
+    #[test]
+    fn endpoint_errors_never_echo_query_or_userinfo() {
+        for url in [
+            "http://user:pa55word@10.0.0.5/v1?token=s3cret",
+            "ftp://user:pa55word@127.0.0.1/x?token=s3cret",
+            "http://user:pa55word@[::1/x?token=s3cret",
+        ] {
+            let err = parse_endpoint(url).unwrap_err();
+            assert!(!err.contains("s3cret") && !err.contains("pa55word"), "{err}");
+        }
     }
 
     #[test]
@@ -365,10 +488,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transcribe_errors_never_carry_the_query_string() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let url = format!("http://user:pa55word@{address}/v1/audio/transcriptions?token=s3cret");
+        let provider = OpenAiCompatibleProvider::new(&url).unwrap();
+        let err = provider.transcribe(vec![0.1; 1600], None, None).await.unwrap_err();
+        let TranscriptionError::EngineFailed(message) = err else { panic!("{err:?}") };
+        assert!(message.contains(&format!("http://{address}/v1/audio/transcriptions")), "{message}");
+        assert!(!message.contains("s3cret") && !message.contains("pa55word"), "{message}");
+    }
+
+    #[tokio::test]
     async fn provider_is_ready_without_a_local_model() {
         let provider = OpenAiCompatibleProvider::new(DEFAULT_ENDPOINT).unwrap();
         assert!(provider.is_model_loaded().await);
         assert_eq!(provider.get_current_model().await.as_deref(), Some(DEFAULT_ENDPOINT));
+    }
+
+    #[tokio::test]
+    async fn current_model_names_the_server_without_secrets() {
+        let provider =
+            OpenAiCompatibleProvider::new("https://user:pa55word@stt.example/v1/audio/transcriptions?token=s3cret")
+                .unwrap();
+        assert_eq!(
+            provider.get_current_model().await.as_deref(),
+            Some("https://stt.example/v1/audio/transcriptions")
+        );
     }
 
     /// The request format against the real local router: one second of a

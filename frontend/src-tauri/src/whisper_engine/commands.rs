@@ -664,7 +664,10 @@ pub async fn whisper_validate_model_ready_with_config<R: tauri::Runtime>(
                 log::info!(
                     "Got transcript config from API - provider: {}, model: {}",
                     config.provider,
-                    config.model
+                    crate::audio::transcription::openai_compatible_provider::loggable_model(
+                        &config.provider,
+                        &config.model
+                    )
                 );
                 if config.provider == "localWhisper" && !config.model.is_empty() {
                     log::info!("Using user's configured model: {}", config.model);

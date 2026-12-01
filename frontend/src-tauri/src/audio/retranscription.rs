@@ -10,6 +10,7 @@ use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
 use crate::whisper_engine::WhisperEngine;
+use super::transcription::openai_compatible_provider::loggable_model;
 use super::transcription::{OpenAiCompatibleProvider, TranscriptionProvider};
 
 /// `provider` for the live transcription server (the saved transcript
@@ -288,7 +289,10 @@ async fn run_retranscription<R: Runtime>(
 
     info!(
         "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}",
-        meeting_id, language, model, provider
+        meeting_id,
+        language,
+        model.as_deref().map(|model| loggable_model(provider.as_deref().unwrap_or_default(), model)),
+        provider
     );
 
     let source_count = sources.len();
@@ -839,7 +843,11 @@ async fn get_configured_whisper_model<R: Runtime>(app: &AppHandle<R>) -> Result<
 
     match result {
         Some((provider, model)) => {
-            info!("Found transcript config: provider={}, model={}", provider, model);
+            info!(
+                "Found transcript config: provider={}, model={}",
+                provider,
+                loggable_model(&provider, &model)
+            );
 
             // Check if provider is Whisper-based
             if provider == "localWhisper" || provider == "whisper" {
@@ -939,7 +947,11 @@ async fn get_configured_parakeet_model<R: Runtime>(app: &AppHandle<R>) -> Result
 
     match result {
         Some((provider, model)) => {
-            info!("Found transcript config: provider={}, model={}", provider, model);
+            info!(
+                "Found transcript config: provider={}, model={}",
+                provider,
+                loggable_model(&provider, &model)
+            );
 
             if provider == "parakeet" {
                 Ok(model)

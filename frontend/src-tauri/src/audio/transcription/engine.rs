@@ -2,6 +2,7 @@
 //
 // TranscriptionEngine enum and model initialization/validation logic.
 
+use super::openai_compatible_provider::loggable_model;
 use super::provider::TranscriptionProvider;
 use log::{info, warn};
 use std::sync::Arc;
@@ -65,7 +66,8 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
         Ok(Some(config)) => {
             info!(
                 "📝 Found transcript config - provider: {}, model: {}",
-                config.provider, config.model
+                config.provider,
+                loggable_model(&config.provider, &config.model)
             );
             config
         }
@@ -138,9 +140,15 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
         }
         "openaiCompatible" => {
             // Offline check only: whether the server answers shows per segment.
-            info!("🔍 Validating transcription server URL '{}'...", config.model);
+            info!(
+                "🔍 Validating transcription server URL '{}'...",
+                loggable_model(&config.provider, &config.model)
+            );
             super::openai_compatible_provider::parse_endpoint(&config.model).map(|url| {
-                info!("✅ Live transcription will use the server at {}", url);
+                info!(
+                    "✅ Live transcription will use the server at {}",
+                    super::openai_compatible_provider::redacted_endpoint(&url)
+                );
             })
         }
         other => {
@@ -168,7 +176,8 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
         Ok(Some(config)) => {
             info!(
                 "📝 Transcript config - provider: {}, model: {}",
-                config.provider, config.model
+                config.provider,
+                loggable_model(&config.provider, &config.model)
             );
             config
         }
@@ -221,7 +230,10 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
             }
         }
         "openaiCompatible" => {
-            info!("🌐 Using the transcription server at {}", config.model);
+            info!(
+                "🌐 Using the transcription server at {}",
+                loggable_model(&config.provider, &config.model)
+            );
             let provider = super::openai_compatible_provider::OpenAiCompatibleProvider::new(&config.model)?;
             Ok(TranscriptionEngine::Provider(Arc::new(provider)))
         }
@@ -265,7 +277,8 @@ pub async fn get_or_init_whisper<R: Runtime>(
                 Ok(Some(config)) => {
                     info!(
                         "📝 Saved transcript config - provider: {}, model: {}",
-                        config.provider, config.model
+                        config.provider,
+                        loggable_model(&config.provider, &config.model)
                     );
                     if config.provider == "localWhisper" && !config.model.is_empty() {
                         Some(config.model)
@@ -341,7 +354,8 @@ pub async fn get_or_init_whisper<R: Runtime>(
             Ok(Some(config)) => {
                 info!(
                     "Got transcript config from API - provider: {}, model: {}",
-                    config.provider, config.model
+                    config.provider,
+                    loggable_model(&config.provider, &config.model)
                 );
                 if config.provider == "localWhisper" {
                     info!("Using model from API config: {}", config.model);

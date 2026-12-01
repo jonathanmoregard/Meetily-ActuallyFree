@@ -778,7 +778,10 @@ pub async fn api_get_transcript_config<R: Runtime>(
             log_info!(
                 "Found transcript config: provider={}, model={}",
                 &config.provider,
-                &config.model
+                crate::audio::transcription::openai_compatible_provider::loggable_model(
+                    &config.provider,
+                    &config.model
+                )
             );
             match SettingsRepository::get_transcript_api_key(pool, &config.provider).await {
                 Ok(api_key) => {
