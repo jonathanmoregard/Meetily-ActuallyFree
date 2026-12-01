@@ -17,6 +17,7 @@ import type { RawModelInfo } from '@/hooks/useTranscriptionModels';
 import { isVisibleParakeetModel } from '@/lib/parakeet';
 import { useLabs } from '@/hooks/useLabs';
 import { DEFAULT_TRANSCRIPTION_SERVER_URL, parseTranscriptionServerUrl } from '@/lib/transcription-provider';
+import { liveRetranscriptionDetail, selectedPostCallCard } from '@/lib/post-call-choice';
 
 export interface TranscriptModelProps {
     provider: 'localWhisper' | 'parakeet' | 'openaiCompatible' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
@@ -309,9 +310,16 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
             ? installedWhisperModels.find((model) => model.name === postCallConfig.model)
             : undefined)
         || installedWhisperModels[0];
-    const effectivePostCallProvider = postCallConfig.provider === 'live'
-        ? (uiProvider === 'localWhisper' ? 'whisper' : 'parakeet')
-        : postCallConfig.provider;
+    // The card shown as selected: "Same as live" is its own card, never the
+    // engine live happens to use.
+    const effectivePostCallProvider = selectedPostCallCard(postCallConfig.provider);
+    // Whether post-call runs Whisper, chosen directly or through live.
+    const postCallUsesWhisper = postCallConfig.provider === 'whisper'
+        || (postCallConfig.provider === 'live' && uiProvider === 'localWhisper');
+    const canSavePostCall = !isLoadingPostCall && !isSavingPostCall;
+    const selectLivePostCall = () => {
+        if (canSavePostCall) void savePostCallConfig(DEFAULT_POST_CALL_CONFIG);
+    };
     const effectivePostCallModel = postCallConfig.provider === 'live'
         ? transcriptModelConfig.model
         : postCallConfig.model;
@@ -544,6 +552,43 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                 </div>
 
                 <div
+                    className={`space-y-3 rounded-xl border p-4 transition-colors ${canSavePostCall ? 'cursor-pointer hover:border-[var(--af-accent)]' : ''} ${effectivePostCallProvider === 'live'
+                    ? 'border-[var(--af-accent)] bg-[var(--af-accent-soft)] ring-1 ring-af-accent/50'
+                    : 'border-[var(--af-border-strong)] bg-[var(--af-panel-2)]'}`}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={effectivePostCallProvider === 'live'}
+                    onClick={selectLivePostCall}
+                    onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            selectLivePostCall();
+                        }
+                    }}
+                >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="flex min-w-0 items-start gap-3">
+                            <Radio className="mt-0.5 h-5 w-5 shrink-0 text-af-accent" />
+                            <div>
+                                <h4 className="font-semibold">Same as live transcription</h4>
+                                <p className="mt-1 text-sm text-[var(--af-text-2)]">
+                                    {liveRetranscriptionDetail(transcriptModelConfig.provider)}
+                                </p>
+                            </div>
+                        </div>
+                        {effectivePostCallProvider === 'live' ? (
+                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-af-accent/40 bg-af-accent/10 px-2.5 py-1 text-xs font-medium text-af-accent">
+                                <CheckCircle2 className="h-3.5 w-3.5" /> Selected for post-call
+                            </span>
+                        ) : (
+                            <span className="rounded-full border border-[var(--af-border-strong)] px-2.5 py-1 text-xs font-medium text-[var(--af-text-2)]">
+                                Click to select
+                            </span>
+                        )}
+                    </div>
+                </div>
+
+                <div
                     className={`space-y-3 rounded-xl border p-4 transition-colors ${postCallWhisperModel && !isLoadingPostCall && !isSavingPostCall ? 'cursor-pointer hover:border-[var(--af-accent)]' : ''} ${effectivePostCallProvider === 'whisper'
                     ? 'border-[var(--af-accent)] bg-[var(--af-accent-soft)] ring-1 ring-af-accent/50'
                     : 'border-[var(--af-border-strong)] bg-[var(--af-panel-2)]'}`}
@@ -678,7 +723,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                     ) : postCallSaved ? (
                         <span className="inline-flex items-center gap-1 text-af-success"><Check className="h-3.5 w-3.5" /> Post-call default saved</span>
                     ) : postCallConfig.provider === 'live' ? (
-                        <span className="text-[var(--af-text-3)]">This currently follows your live model. Choosing either card makes post-call selection independent.</span>
+                        <span className="text-[var(--af-text-3)]">This currently follows your live model. Choosing Whisper or Parakeet makes post-call selection independent.</span>
                     ) : null}
                 </div>
 
@@ -693,7 +738,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                     </summary>
                     <div className={`border-t border-[var(--af-border)] bg-[var(--af-panel-2)] px-4 py-4 ${isSavingPostCall ? 'pointer-events-none opacity-70' : ''}`}>
                         <ModelManager
-                            selectedModel={effectivePostCallProvider === 'whisper' ? effectivePostCallModel : undefined}
+                            selectedModel={postCallUsesWhisper ? effectivePostCallModel : undefined}
                             onModelSelect={handlePostCallWhisperSelect}
                             autoSave={false}
                         />
