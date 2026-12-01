@@ -11,6 +11,10 @@ pub struct Notification {
     pub icon: Option<String>,
     pub sound: bool,
     pub actions: Vec<NotificationAction>,
+    /// For a meeting prompt: the frontend's id of that prompt, sent back when
+    /// its Start recording action is pressed.
+    #[serde(default)]
+    pub prompt_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +69,7 @@ impl Notification {
             icon: None,
             sound: true,
             actions: vec![],
+            prompt_id: None,
         }
     }
 
@@ -97,6 +102,28 @@ impl Notification {
         self.actions.push(action);
         self
     }
+
+    /// The meeting prompt this notification belongs to (see `prompt_id`).
+    pub fn with_prompt_id(mut self, prompt_id: Option<String>) -> Self {
+        self.prompt_id = prompt_id;
+        self
+    }
+
+    /// What its Start recording action sends as
+    /// `start-recording-from-notification`.
+    pub fn start_recording_payload(&self) -> StartRecordingFromNotification {
+        StartRecordingFromNotification { prompt_id: self.prompt_id.clone() }
+    }
+}
+
+/// Payload of `start-recording-from-notification`: the meeting prompt whose
+/// Start recording was pressed, so the frontend starts the recording for that
+/// prompt's call (and ignores a prompt that has expired). `None` for a
+/// notification that is no meeting prompt (Windows puts the button on every
+/// toast).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StartRecordingFromNotification {
+    pub prompt_id: Option<String>,
 }
 
 impl Default for NotificationPriority {

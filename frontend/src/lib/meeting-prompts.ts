@@ -1,0 +1,60 @@
+import type { AutomatedCall } from './meeting-automation';
+
+/**
+ * Meeting Detection prompts and their native notifications.
+ *
+ * Each prompt gets an id that travels with its OS notification; the
+ * notification's Start recording action sends it back as the payload of
+ * `start-recording-from-notification` (Rust `StartRecordingFromNotification`).
+ * Resolving that id ties the recording to the call the notification was shown
+ * for, not to whichever call was detected last.
+ */
+
+/** How the root layout acts on a native Start recording action. */
+export type NotificationStart =
+  /** A prompt still open: start the recording for its call. */
+  | { kind: 'call'; call: AutomatedCall }
+  /** Not a meeting prompt (Windows puts the button on every toast): start a recording tied to no call. */
+  | { kind: 'untagged' }
+  /** A prompt that is gone (its call ended, too old, or from an earlier run): ignore it. */
+  | { kind: 'expired' };
+
+/** Ids unique across app runs, so a notification left over from an earlier run never matches. */
+const RUN = Date.now().toString(36);
+
+export class MeetingPrompts {
+  private readonly prompts = new Map<string, AutomatedCall>();
+  private counter = 0;
+
+  /** At most `limit` prompts stay open; older ones expire. */
+  constructor(private readonly limit = 20) {}
+
+  /** A prompt was shown for `call`; returns the id to give its notification. */
+  open(call: AutomatedCall): string {
+    const id = `${RUN}-${++this.counter}`;
+    this.prompts.set(id, { app: call.app, process: call.process });
+    while (this.prompts.size > this.limit) {
+      const oldest = this.prompts.keys().next().value;
+      if (oldest === undefined) break;
+      this.prompts.delete(oldest);
+    }
+    return id;
+  }
+
+  /** The call `process` ended: Start on its prompts no longer starts anything. */
+  callEnded(process: string): void {
+    for (const [id, call] of this.prompts) {
+      if (call.process === process) this.prompts.delete(id);
+    }
+  }
+
+  /** What a native Start recording action with `payload` should do. */
+  resolveStart(payload: unknown): NotificationStart {
+    const promptId = payload && typeof payload === 'object'
+      ? (payload as { prompt_id?: unknown }).prompt_id
+      : undefined;
+    if (typeof promptId !== 'string') return { kind: 'untagged' };
+    const call = this.prompts.get(promptId);
+    return call ? { kind: 'call', call: { ...call } } : { kind: 'expired' };
+  }
+}

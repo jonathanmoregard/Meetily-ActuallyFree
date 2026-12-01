@@ -38,6 +38,7 @@ impl<R: Runtime> SystemNotificationHandler<R> {
                 &self.app_handle,
                 &notification.title,
                 &notification.body,
+                notification.start_recording_payload(),
             ) {
                 Ok(_) => {
                     log_info!("Showed native Windows toast: {}", notification.title);

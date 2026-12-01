@@ -109,12 +109,14 @@ fn register_aumid(icon: &Path) -> std::io::Result<()> {
 }
 
 /// Show a native toast attributed to Meetily, with a **Start recording** action.
-/// Button (and body click) emit `start-recording-from-notification` so the UI
-/// can start capture the same way as the sidebar / in-app toast.
+/// Button (and body click) emit `start-recording-from-notification` with
+/// `start` (which meeting prompt, if any) so the UI can start capture the same
+/// way as the sidebar / in-app toast.
 pub fn show_toast<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     title: &str,
     body: &str,
+    start: crate::notifications::types::StartRecordingFromNotification,
 ) -> Result<(), String> {
     ensure_app_identity();
 
@@ -140,7 +142,7 @@ pub fn show_toast<R: tauri::Runtime>(
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
-                let _ = app_click.emit("start-recording-from-notification", ());
+                let _ = app_click.emit("start-recording-from-notification", start.clone());
             }
             Ok(())
         })

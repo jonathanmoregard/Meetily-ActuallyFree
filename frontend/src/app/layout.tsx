@@ -31,6 +31,7 @@ import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { loadLabsPreferences } from '@/lib/labs'
 import { automatedRecording, endAutomatedRecording, markAutomatedStart } from '@/lib/meeting-automation'
+import { MeetingPrompts } from '@/lib/meeting-prompts'
 import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
 import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
 import { RouteWarmup } from '@/components/RouteWarmup'
@@ -45,6 +46,10 @@ if (process.env.NODE_ENV === 'development' && typeof window !== 'undefined' && !
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   require('@/dev/preview').installPreviewMocks()
 }
+
+// Meeting Detection prompts shown as OS notifications, by id (see meeting-prompts).
+// Module-level so prompts outlive the listener effect re-running.
+const meetingPrompts = new MeetingPrompts()
 
 // Dynamically import heavy dialogs and onboarding wizard so app/layout.js stays lightweight
 // and cold-compiles quickly without timing out on slow startup or high CPU load.
@@ -307,8 +312,6 @@ export default function RootLayout({
   // stopped. The compact bar's window never starts or stops recordings.
   useEffect(() => {
     if (!startupResolved || startupError || pendingCrashReport || isMinibar || !recordingNoticeAcknowledged) return
-    // The call the latest prompt was for; its Start recording button carries no payload.
-    let promptedCall: { app: string; process: string } | null = null;
     const startPromptedRecording = (call: { app: string; process: string } | null) => {
       if (showOnboarding) {
         toast.error('Please complete setup first', {
@@ -339,10 +342,11 @@ export default function RootLayout({
 
         // OS notification with a Start recording button (Windows toast; Linux
         // desktop notification with Start recording / Skip). Its button emits
-        // start-recording-from-notification below; nothing starts without it.
-        promptedCall = { app, process };
+        // start-recording-from-notification below, naming this prompt, so it
+        // starts the recording for this call; nothing starts without it.
         if (notify) {
-          invoke('show_meeting_detected_notification', { app }).catch(() => {});
+          const promptId = meetingPrompts.open({ app, process });
+          invoke('show_meeting_detected_notification', { app, promptId }).catch(() => {});
         }
 
         // In-app prompt with a one-click start action.
@@ -357,11 +361,21 @@ export default function RootLayout({
       }
     );
 
-    // OS notification button → same start path as sidebar / in-app toast.
-    const unlistenStart = listen('start-recording-from-notification', () => startPromptedRecording(promptedCall));
+    // OS notification button → same start path as sidebar / in-app toast, for
+    // the call that notification was shown for. A prompt whose call has ended
+    // starts nothing.
+    const unlistenStart = listen<unknown>('start-recording-from-notification', (event) => {
+      const start = meetingPrompts.resolveStart(event.payload);
+      if (start.kind === 'expired') {
+        console.log('[Layout] Ignoring Start recording from an expired meeting prompt');
+        return;
+      }
+      startPromptedRecording(start.kind === 'call' ? start.call : null);
+    });
 
     // Only a recording started for this same detected call is stopped.
     const unlistenEnd = listen<{ app: string; process: string }>('meeting-ended', (event) => {
+      meetingPrompts.callEnded(event.payload.process);
       const call = automatedRecording();
       if (!call || call.process !== event.payload.process || !loadLabsPreferences().meetingAutoStop) return;
       void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
