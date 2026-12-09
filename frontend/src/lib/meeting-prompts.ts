@@ -1,4 +1,4 @@
-import type { AutomatedCall } from './meeting-automation';
+import { sameCall, type AutomatedCall } from './meeting-automation';
 
 /**
  * Meeting Detection prompts and their native notifications.
@@ -41,11 +41,14 @@ export class MeetingPrompts {
     return id;
   }
 
-  /** The call `process` ended: Start on its prompts no longer starts anything. */
-  callEnded(process: string): void {
-    for (const [id, call] of this.prompts) {
-      if (call.process === process) this.prompts.delete(id);
-    }
+  /**
+   * The call `ended` ended: Start on its prompts no longer starts anything.
+   * Returns those prompts' ids, so their in-app toasts can be dismissed.
+   */
+  callEnded(ended: AutomatedCall): string[] {
+    const expired = [...this.prompts].filter(([, call]) => sameCall(call, ended)).map(([id]) => id);
+    for (const id of expired) this.prompts.delete(id);
+    return expired;
   }
 
   /** What a native Start recording action with `payload` should do. */

@@ -144,8 +144,18 @@ pub struct OpenAiCompatibleProvider {
 impl OpenAiCompatibleProvider {
     pub fn new(endpoint: &str) -> Result<Self, String> {
         let endpoint = parse_endpoint(endpoint)?;
-        let client = reqwest::Client::builder()
+        // A redirect would re-send the meeting audio elsewhere, with the
+        // configured URL (and any token in its query) as the Referer.
+        let mut client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
+        // Plain http is allowed only to this computer; a system proxy would
+        // carry that unencrypted audio off it. A remote https server still
+        // goes through the proxy, which only tunnels the TLS stream.
+        if is_loopback(&endpoint) {
+            client = client.no_proxy();
+        }
+        let client = client
             .build()
             .map_err(|e| format!("Could not create the HTTP client: {}", e))?;
         Ok(Self { client, endpoint })
@@ -383,6 +393,15 @@ mod tests {
         status: &'static str,
         body: &'static str,
     ) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+        serve_once_with(status, String::new(), body).await
+    }
+
+    /// `serve_once` whose reply also carries `headers` (each ending in CRLF).
+    async fn serve_once_with(
+        status: &'static str,
+        headers: String,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1/audio/transcriptions", listener.local_addr().unwrap());
         let handle = tokio::spawn(async move {
@@ -411,7 +430,7 @@ mod tests {
                 }
             }
             let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(reply.as_bytes()).await.unwrap();
@@ -498,6 +517,57 @@ mod tests {
         let TranscriptionError::EngineFailed(message) = err else { panic!("{err:?}") };
         assert!(message.contains(&format!("http://{address}/v1/audio/transcriptions")), "{message}");
         assert!(!message.contains("s3cret") && !message.contains("pa55word"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn transcribe_never_follows_a_redirect() {
+        // A redirect would re-send the request elsewhere, the original URL
+        // (query token included) in its Referer.
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("Location: http://{}/elsewhere\r\n", elsewhere.local_addr().unwrap());
+        let (url, _server) = serve_once_with("303 See Other", location, "").await;
+        let provider = OpenAiCompatibleProvider::new(&format!("{url}?token=s3cret")).unwrap();
+        let err = provider.transcribe(vec![0.1; 1600], None, None).await.unwrap_err();
+        let TranscriptionError::EngineFailed(message) = err else { panic!("{err:?}") };
+        assert!(message.contains("303"), "{message}");
+        let followed = tokio::time::timeout(Duration::from_millis(300), elsewhere.accept()).await;
+        assert!(followed.is_err(), "the redirect target was contacted");
+    }
+
+    /// Run by `loopback_requests_bypass_the_system_proxy` in a child process
+    /// whose HTTP_PROXY names a port nothing listens on.
+    #[tokio::test]
+    #[ignore = "run by loopback_requests_bypass_the_system_proxy"]
+    async fn loopback_request_under_a_dead_system_proxy() {
+        let (url, server) = serve_once("200 OK", r#"{"text":"hej"}"#).await;
+        let provider = OpenAiCompatibleProvider::new(&url).unwrap();
+        let result = provider.transcribe(vec![0.1; 1600], None, None).await;
+        assert_eq!(result.expect("sent straight to the loopback server").text, "hej");
+        server.await.unwrap();
+    }
+
+    /// Meeting audio to the loopback server is plain http: a system proxy
+    /// must never carry it. reqwest reads the proxy variables once per
+    /// process, so the request runs in a child test process.
+    #[test]
+    fn loopback_requests_bypass_the_system_proxy() {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", dead.local_addr().unwrap());
+        drop(dead);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "audio::transcription::openai_compatible_provider::tests::loopback_request_under_a_dead_system_proxy",
+            "--ignored",
+            "--nocapture",
+        ]);
+        for name in ["NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"] {
+            child.env_remove(name);
+        }
+        let output = child.env("HTTP_PROXY", &proxy).env("http_proxy", &proxy).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("1 passed"), "the child ran no test: {stdout}");
     }
 
     #[tokio::test]

@@ -1179,8 +1179,9 @@ impl WhisperEngine {
 
 /// Extra ggml models dropped into the models directory, beyond the catalog.
 ///
-/// A regular `ggml-<name>.bin` file of at least 1 MiB whose header carries a
-/// ggml/GGUF magic is listed as model `<name>` (the app derives filenames as
+/// A regular `ggml-<name>.bin` file of at least 1 MiB whose header is the one
+/// whisper.cpp loads (GGML_FILE_MAGIC 0x67676d6c, little-endian: "lmgg") is
+/// listed as model `<name>` (the app derives filenames as
 /// `ggml-{name}.bin` everywhere). Catalog filenames are skipped; they are
 /// reported by the catalog with their own size checks.
 pub(crate) fn discover_custom_models(models_dir: &std::path::Path) -> Vec<ModelInfo> {
@@ -1193,7 +1194,7 @@ pub(crate) fn discover_custom_models(models_dir: &std::path::Path) -> Vec<ModelI
         let mut header = [0u8; 4];
         std::fs::File::open(path)
             .and_then(|mut f| f.read_exact(&mut header))
-            .is_ok_and(|_| [b"ggml", b"GGUF", b"ggmf", b"lmgg", b"FUGU", b"fmgg"].contains(&&header))
+            .is_ok_and(|_| &header == b"lmgg")
     };
 
     let mut models: Vec<ModelInfo> = entries
@@ -1258,7 +1259,7 @@ mod custom_model_tests {
     fn lists_dropped_in_ggml_models_by_name() {
         let dir = tempfile::tempdir().unwrap();
         write_model(dir.path(), "ggml-kb-whisper-large.bin", b"lmgg\x01\x00\x00\x00", 3 * MIB);
-        write_model(dir.path(), "ggml-kb-whisper-medium-q5_0.bin", b"GGUF\x03\x00\x00\x00", 2 * MIB);
+        write_model(dir.path(), "ggml-kb-whisper-medium-q5_0.bin", b"lmgg\x01\x00\x00\x00", 2 * MIB);
 
         let models = discover_custom_models(dir.path());
         assert_eq!(models.len(), 2);
@@ -1283,6 +1284,23 @@ mod custom_model_tests {
         write_model(dir.path(), "ggml-random.bin", b"PK\x03\x04zip!", 2 * MIB); // no ggml magic
         write_model(dir.path(), "ggml-stub.bin", magic, 4096); // too small to be a model
         std::fs::create_dir(dir.path().join("ggml-folder.bin")).unwrap();
+        assert_eq!(names(dir.path()), Vec::<String>::new());
+    }
+
+    /// whisper.cpp loads only GGML_FILE_MAGIC (0x67676d6c) written little-endian,
+    /// "lmgg" on disk; any other header fails with "invalid model data (bad magic)".
+    #[test]
+    fn skips_files_whisper_cpp_cannot_load() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, magic) in [
+            ("gguf", b"GGUF\x03\x00\x00\x00"),
+            ("ggml-big-endian", b"ggml\x01\x00\x00\x00"),
+            ("ggmf", b"ggmf\x01\x00\x00\x00"),
+            ("fmgg", b"fmgg\x01\x00\x00\x00"),
+            ("fugu", b"FUGU\x03\x00\x00\x00"),
+        ] {
+            write_model(dir.path(), &format!("ggml-{name}.bin"), magic, 2 * MIB);
+        }
         assert_eq!(names(dir.path()), Vec::<String>::new());
     }
 

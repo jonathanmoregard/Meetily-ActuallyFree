@@ -30,7 +30,13 @@ import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcess
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { loadLabsPreferences } from '@/lib/labs'
-import { automatedRecording, endAutomatedRecording, markAutomatedStart } from '@/lib/meeting-automation'
+import {
+  AUTOMATED_CALL_ENDED_EVENT,
+  automatedCallEnded,
+  endAutomatedRecording,
+  markAutomatedStart,
+  type AutomatedCall,
+} from '@/lib/meeting-automation'
 import { MeetingPrompts } from '@/lib/meeting-prompts'
 import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
 import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
@@ -340,22 +346,28 @@ export default function RootLayout({
           return;
         }
 
+        // One prompt per detection, shown in the app and (with notify) as an
         // OS notification with a Start recording button (Windows toast; Linux
-        // desktop notification with Start recording / Skip). Its button emits
-        // start-recording-from-notification below, naming this prompt, so it
-        // starts the recording for this call; nothing starts without it.
+        // desktop notification with Start recording / Skip). That button emits
+        // start-recording-from-notification below, naming this prompt. Both
+        // Start actions start the recording for this call while the call
+        // lasts; nothing starts without one.
+        const promptId = meetingPrompts.open({ app, process });
         if (notify) {
-          const promptId = meetingPrompts.open({ app, process });
           invoke('show_meeting_detected_notification', { app, promptId }).catch(() => {});
         }
 
-        // In-app prompt with a one-click start action.
+        // In-app prompt with a one-click start action; dismissed when its call ends.
         toast(`${app} meeting detected`, {
+          id: promptId,
           description: 'Capture mic + system audio in Meetily.',
           duration: 20000,
           action: {
             label: 'Start recording',
-            onClick: startRecording,
+            onClick: () => {
+              const start = meetingPrompts.resolveStart({ prompt_id: promptId });
+              if (start.kind === 'call') startPromptedRecording(start.call);
+            },
           },
         });
       }
@@ -374,10 +386,8 @@ export default function RootLayout({
     });
 
     // Only a recording started for this same detected call is stopped.
-    const unlistenEnd = listen<{ app: string; process: string }>('meeting-ended', (event) => {
-      meetingPrompts.callEnded(event.payload.process);
-      const call = automatedRecording();
-      if (!call || call.process !== event.payload.process || !loadLabsPreferences().meetingAutoStop) return;
+    const stopForEndedCall = (call: AutomatedCall) => {
+      if (!loadLabsPreferences().meetingAutoStop) return;
       void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
         if (!state.is_recording) {
           endAutomatedRecording();
@@ -386,12 +396,21 @@ export default function RootLayout({
         toast(`${call.app} call ended`, { description: 'Meeting automation is stopping and saving the recording.' });
         requestRecordingStop((href) => router.push(href));
       }).catch((error) => console.error('Could not check recording state for meeting automation:', error));
+    };
+    const unlistenEnd = listen<AutomatedCall>('meeting-ended', (event) => {
+      for (const id of meetingPrompts.callEnded(event.payload)) toast.dismiss(id);
+      const call = automatedCallEnded(event.payload);
+      if (call) stopForEndedCall(call);
     });
+    // A call that ended while its recording was still starting (useRecordingStart).
+    const onEndedWhileStarting = (event: Event) => stopForEndedCall((event as CustomEvent<AutomatedCall>).detail);
+    window.addEventListener(AUTOMATED_CALL_ENDED_EVENT, onEndedWhileStarting);
 
     return () => {
       unlisten.then((fn) => fn());
       unlistenStart.then((fn) => fn());
       unlistenEnd.then((fn) => fn());
+      window.removeEventListener(AUTOMATED_CALL_ENDED_EVENT, onEndedWhileStarting);
     };
   }, [showOnboarding, startupResolved, startupError, pendingCrashReport, isMinibar, router, recordingNoticeAcknowledged]);
 

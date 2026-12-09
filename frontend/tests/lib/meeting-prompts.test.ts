@@ -18,9 +18,21 @@ describe('MeetingPrompts.resolveStart', () => {
     const prompts = new MeetingPrompts();
     const zoomPrompt = prompts.open(zoom);
     const teamsPrompt = prompts.open(teams);
-    prompts.callEnded(zoom.process);
+    expect(prompts.callEnded(zoom)).toEqual([zoomPrompt]);
     expect(prompts.resolveStart({ prompt_id: zoomPrompt })).toEqual({ kind: 'expired' });
     expect(prompts.resolveStart({ prompt_id: teamsPrompt })).toEqual({ kind: 'call', call: teams });
+  });
+
+  test('ending one call keeps the prompt of another call in the same process', () => {
+    // Linux reports Electron apps by the process name "electron".
+    const electronTeams = { app: 'Microsoft Teams', process: 'electron' };
+    const electronSlack = { app: 'Slack', process: 'electron' };
+    const prompts = new MeetingPrompts();
+    const teamsPrompt = prompts.open(electronTeams);
+    const slackPrompt = prompts.open(electronSlack);
+    expect(prompts.callEnded(electronSlack)).toEqual([slackPrompt]);
+    expect(prompts.resolveStart({ prompt_id: teamsPrompt })).toEqual({ kind: 'call', call: electronTeams });
+    expect(prompts.resolveStart({ prompt_id: slackPrompt })).toEqual({ kind: 'expired' });
   });
 
   test('a prompt this session never opened is expired', () => {

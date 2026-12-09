@@ -9,7 +9,12 @@ import { recordingService } from '@/services/recordingService';
 import { readPendingGroup } from '@/lib/groups';
 import { automaticTitle, beginLiveSession } from '@/lib/live-session';
 import { AUTO_START_KEY, START_RECORDING_EVENT } from '@/lib/recording-launch';
-import { beginAutomatedRecording, endAutomatedRecording, takeAutomatedStart } from '@/lib/meeting-automation';
+import {
+  AUTOMATED_CALL_ENDED_EVENT,
+  beginAutomatedRecording,
+  endAutomatedRecording,
+  takeAutomatedStart,
+} from '@/lib/meeting-automation';
 import { loadLabsPreferences } from '@/lib/labs';
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
@@ -187,8 +192,11 @@ export function useRecordingStart(
       markRecordingStarted(startedAt);
       Analytics.trackButtonClick('start_recording', source);
       if (call) {
-        beginAutomatedRecording(call);
-        if (loadLabsPreferences().meetingAutoStop) {
+        if (beginAutomatedRecording(call)) {
+          // The call ended during setup, before this recording was its own:
+          // stop it now, as its meeting-ended would have.
+          window.dispatchEvent(new CustomEvent(AUTOMATED_CALL_ENDED_EVENT, { detail: call }));
+        } else if (loadLabsPreferences().meetingAutoStop) {
           toast(`Recording your ${call.app} call`, {
             description: 'It stops and saves when the call ends.',
             duration: 10000,

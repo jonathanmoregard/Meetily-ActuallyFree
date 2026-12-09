@@ -15,6 +15,7 @@ Object.assign(globalThis, {
 });
 
 const {
+  automatedCallEnded,
   automatedRecording,
   beginAutomatedRecording,
   endAutomatedRecording,
@@ -23,6 +24,9 @@ const {
 } = await import('../../src/lib/meeting-automation.ts');
 
 const zoom = { app: 'Zoom', process: 'Zoom.exe' };
+// Two Electron apps: Linux reports both with the process name "electron".
+const teams = { app: 'Microsoft Teams', process: 'electron' };
+const slack = { app: 'Slack', process: 'electron' };
 
 describe('meeting automation hand-off', () => {
   beforeEach(() => {
@@ -53,6 +57,39 @@ describe('meeting automation hand-off', () => {
   test('reads the bare process name that #38 stored', () => {
     store.set('labsAutoRecordingProcess', 'Teams.exe');
     assert.deepEqual(automatedRecording(), { app: 'Teams.exe', process: 'Teams.exe' });
+  });
+
+  test('the recording stops for its own call only, not another call of the same process', () => {
+    beginAutomatedRecording(teams);
+    assert.equal(automatedCallEnded(slack), null);
+    assert.deepEqual(automatedRecording(), teams);
+    assert.deepEqual(automatedCallEnded(teams), teams);
+  });
+
+  test('a call that ends while its recording is starting is reported when the recording begins', () => {
+    markAutomatedStart(zoom);
+    assert.deepEqual(takeAutomatedStart(), zoom);
+    // The call ends during model preparation: no recording owns it yet.
+    assert.equal(automatedCallEnded(zoom), null);
+    assert.equal(beginAutomatedRecording(zoom), true);
+    assert.deepEqual(automatedRecording(), zoom);
+  });
+
+  test('a recording whose call is still going begins normally', () => {
+    markAutomatedStart(teams);
+    takeAutomatedStart();
+    automatedCallEnded(slack);
+    assert.equal(beginAutomatedRecording(teams), false);
+  });
+
+  test('a call that ended before an earlier start does not mark the next one', () => {
+    markAutomatedStart(zoom);
+    takeAutomatedStart();
+    automatedCallEnded(zoom);
+    endAutomatedRecording(); // that start failed
+    markAutomatedStart(zoom);
+    takeAutomatedStart();
+    assert.equal(beginAutomatedRecording(zoom), false);
   });
 
   test('ending with nothing running announces nothing', () => {
