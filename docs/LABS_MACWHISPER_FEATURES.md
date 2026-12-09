@@ -70,14 +70,23 @@ apps are skipped. A meeting-app keyword match on either name is a meeting. A
 browser holding the mic is a meeting only when an X11 window owned by the
 stream's PID or one of its ancestors (Chrome captures in a child process) has a
 meeting title per `browser_meeting_service`; the titles come from `xprop`, else
-`wmctrl -lp`, and are only read when a browser holds the mic. That function is
-shared with Windows and also recognizes Meet's in-call `Meet - abc-defg-hij`
-title. These results carry `active_media = true`, so Labs automation applies
+`wmctrl -lp`, and are only read for a browser stream not yet tied to a call;
+when they cannot be read in time, such a stream is skipped that scan and the
+other detections stand. That function is shared with Windows and also
+recognizes Meet's in-call `Meet - abc-defg-hij` title. Once a browser call
+has been prompted for, a mic stream from the same browser process is that call
+whatever the windows say: it ends when the browser releases the mic, not when
+the title changes, and two services in one browser process end together.
+These results carry `active_media = true`, so Labs automation applies
 on Linux too; without it the user gets a prompt.
 
 When `pw-dump` is not installed, Linux falls back to the old process-name
 match. When it runs but fails, times out or prints malformed JSON, nothing is
-detected. `DetectionTracker` owns prompt/end state: on Linux a mic detection
+known that scan: no call starts or ends, and no start dwell or end grace runs
+across it (calls already prompted for stay so). `DetectionTracker` owns
+prompt/end state and outlives a monitor restart; `meeting_call_live` asks it
+whether a call is still going, so a recording whose call ended before the
+recorder took the start is not started, or is stopped. On Linux a mic detection
 must persist for `START_DWELL` (10 s, re-scanned when due rather than after a
 full interval) before it prompts, so a short mic test stays silent; other
 platforms use a zero dwell and keep their previous timing. The end grace is 10 s

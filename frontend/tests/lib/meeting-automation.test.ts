@@ -66,32 +66,6 @@ describe('meeting automation hand-off', () => {
     assert.deepEqual(automatedCallEnded(teams), teams);
   });
 
-  test('a call that ends while its recording is starting is reported when the recording begins', () => {
-    markAutomatedStart(zoom);
-    assert.deepEqual(takeAutomatedStart(), zoom);
-    // The call ends during model preparation: no recording owns it yet.
-    assert.equal(automatedCallEnded(zoom), null);
-    assert.equal(beginAutomatedRecording(zoom), true);
-    assert.deepEqual(automatedRecording(), zoom);
-  });
-
-  test('a recording whose call is still going begins normally', () => {
-    markAutomatedStart(teams);
-    takeAutomatedStart();
-    automatedCallEnded(slack);
-    assert.equal(beginAutomatedRecording(teams), false);
-  });
-
-  test('a call that ended before an earlier start does not mark the next one', () => {
-    markAutomatedStart(zoom);
-    takeAutomatedStart();
-    automatedCallEnded(zoom);
-    endAutomatedRecording(); // that start failed
-    markAutomatedStart(zoom);
-    takeAutomatedStart();
-    assert.equal(beginAutomatedRecording(zoom), false);
-  });
-
   test('ending with nothing running announces nothing', () => {
     endAutomatedRecording();
     assert.deepEqual(announced, []);

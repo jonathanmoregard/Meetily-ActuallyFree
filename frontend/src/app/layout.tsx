@@ -31,7 +31,6 @@ import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { loadLabsPreferences } from '@/lib/labs'
 import {
-  AUTOMATED_CALL_ENDED_EVENT,
   automatedCallEnded,
   endAutomatedRecording,
   markAutomatedStart,
@@ -402,15 +401,11 @@ export default function RootLayout({
       const call = automatedCallEnded(event.payload);
       if (call) stopForEndedCall(call);
     });
-    // A call that ended while its recording was still starting (useRecordingStart).
-    const onEndedWhileStarting = (event: Event) => stopForEndedCall((event as CustomEvent<AutomatedCall>).detail);
-    window.addEventListener(AUTOMATED_CALL_ENDED_EVENT, onEndedWhileStarting);
 
     return () => {
       unlisten.then((fn) => fn());
       unlistenStart.then((fn) => fn());
       unlistenEnd.then((fn) => fn());
-      window.removeEventListener(AUTOMATED_CALL_ENDED_EVENT, onEndedWhileStarting);
     };
   }, [showOnboarding, startupResolved, startupError, pendingCrashReport, isMinibar, router, recordingNoticeAcknowledged]);
 

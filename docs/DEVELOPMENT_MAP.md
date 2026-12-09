@@ -201,8 +201,10 @@ saves the **post-call** default; it must not replace the live Parakeet selection
 
 Whisper models come from `config.rs::WHISPER_MODEL_CATALOG` plus
 `whisper_engine.rs::discover_custom_models`: any other `ggml-<name>.bin` in the
-models directory (at least 1 MiB, ggml/GGUF header) is listed as `<name>`,
-Available, in both `discover_models` and `discover_models_standalone`. This is
+models directory (at least 1 MiB, starting with the ggml header whisper.cpp
+loads, `lmgg` on disk) is listed as `<name>`, Available, in both
+`discover_models` and `discover_models_standalone`. GGUF files are not listed:
+whisper.cpp cannot load them. This is
 how fine-tunes such as KB-Whisper (`ggml-kb-whisper-large.bin`) become
 selectable; they have no download URL. Accuracy/speed labels for these are
 inferred from the size word in the name. `custom_model_tests` and

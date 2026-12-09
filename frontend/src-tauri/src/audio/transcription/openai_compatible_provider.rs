@@ -73,6 +73,17 @@ pub fn redacted_endpoint(url: &reqwest::Url) -> String {
     }
 }
 
+/// `message` without the values of `url`'s query, as sent or decoded: a
+/// server or proxy may quote the request URL in its error text.
+fn without_query_values(message: &str, url: &reqwest::Url) -> String {
+    let sent = url.query().unwrap_or_default().split('&').filter_map(|pair| pair.split_once('='));
+    let decoded = url.query_pairs().map(|(_, value)| value.into_owned());
+    sent.map(|(_, value)| value.to_string())
+        .chain(decoded)
+        .filter(|value| !value.is_empty())
+        .fold(message.to_string(), |message, value| message.replace(&value, "<redacted>"))
+}
+
 /// A transcript config's `model` as it may appear in a log line: for the
 /// transcription server (whose model is its URL) the redacted URL, for every
 /// other provider the model name unchanged.
@@ -205,7 +216,7 @@ impl TranscriptionProvider for OpenAiCompatibleProvider {
             .await
             .map_err(|e| failed(format!("could not read the reply: {}", e.without_url())))?;
         let text = parse_reply(status, &body).map_err(|e| match e {
-            TranscriptionError::EngineFailed(message) => failed(message),
+            TranscriptionError::EngineFailed(message) => failed(without_query_values(&message, &self.endpoint)),
             other => other,
         })?;
         Ok(TranscriptResult {
@@ -517,6 +528,23 @@ mod tests {
         let TranscriptionError::EngineFailed(message) = err else { panic!("{err:?}") };
         assert!(message.contains(&format!("http://{address}/v1/audio/transcriptions")), "{message}");
         assert!(!message.contains("s3cret") && !message.contains("pa55word"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn error_replies_quoting_the_request_url_never_carry_its_query_values() {
+        // A server or proxy that quotes the request URI in its error text.
+        let (url, _server) = serve_once(
+            "403 Forbidden",
+            r#"{"error":{"message":"denied: POST /v1/audio/transcriptions?token=s3cr%2Bt&org=acme (decoded s3cr+t)"}}"#,
+        )
+        .await;
+        let provider = OpenAiCompatibleProvider::new(&format!("{url}?token=s3cr%2Bt&org=acme")).unwrap();
+        let err = provider.transcribe(vec![0.1; 1600], None, None).await.unwrap_err();
+        let TranscriptionError::EngineFailed(message) = err else { panic!("{err:?}") };
+        assert!(message.contains("403") && message.contains("denied: POST"), "{message}");
+        for value in ["s3cr%2Bt", "s3cr+t", "acme"] {
+            assert!(!message.contains(value), "{value} in {message}");
+        }
     }
 
     #[tokio::test]

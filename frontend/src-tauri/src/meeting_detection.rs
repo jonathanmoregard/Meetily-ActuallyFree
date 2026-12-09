@@ -27,6 +27,10 @@ use tauri::{AppHandle, Emitter, Runtime};
 static MONITOR_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Current settings, shared with the running loop so changes apply live.
 static SETTINGS: Mutex<Option<MeetingDetectionSettings>> = Mutex::new(None);
+/// The monitor's call tracker, `None` until the first scan with a snapshot.
+/// Kept here so a monitor restart keeps tracking the calls already prompted
+/// for, and so `meeting_call_live` can ask it.
+static TRACKER: Mutex<Option<DetectionTracker>> = Mutex::new(None);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeetingDetectionSettings {
@@ -206,14 +210,17 @@ fn push_detection(found: &mut Vec<Detection>, detection: Detection) {
 
 /// Scan the process list once and return every (non-ignored) meeting app
 /// present, one entry per call. `None` when the scan got no snapshot (Linux:
-/// `pw-dump` failed or timed out).
+/// `pw-dump` failed or timed out). `alerted` are the calls already prompted
+/// for (Linux: a browser holding the mic for one of them is still that call).
 ///
 /// On Windows, when CapabilityAccessManager reports mic/camera holders, we only
 /// alert if a *known* meeting app is among them. We never invent a name from a
 /// random exe (that produced the nonsense "Meetily meeting detected" toast when
 /// this app itself held the mic).
-fn scan_for_meeting_apps(settings: &MeetingDetectionSettings) -> Option<Vec<Detection>> {
+fn scan_for_meeting_apps(settings: &MeetingDetectionSettings, alerted: &[Detection]) -> Option<Vec<Detection>> {
     use sysinfo::System;
+    #[cfg(not(target_os = "linux"))]
+    let _ = alerted;
 
     let mut sys = System::new_all();
     sys.refresh_all();
@@ -221,7 +228,7 @@ fn scan_for_meeting_apps(settings: &MeetingDetectionSettings) -> Option<Vec<Dete
     // Linux: the PipeWire mic-holder signal is authoritative when available;
     // process names alone fire on idle Zoom in the tray.
     #[cfg(target_os = "linux")]
-    match linux_scan(settings, &sys, &run_with_timeout) {
+    match linux_scan(settings, &sys, alerted, &run_with_timeout) {
         Ok(result) => return result,
         Err(error) => {
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -562,17 +569,21 @@ fn parse_pw_dump_mic_holders(json: &str) -> Option<Vec<MicHolder>> {
 
 #[cfg(any(target_os = "linux", test))]
 /// Meeting detection from a `pw-dump` snapshot: every call holding the mic,
-/// empty when none does, `None` when the snapshot does not parse or a browser
-/// holds the mic and the window list could not be read in time.
+/// empty when none does, `None` when the snapshot does not parse.
 ///
-/// `parent_of` walks the process tree (Chrome captures in a child process of
-/// the window owner); `window_titles` lists `(pid, title)` of visible windows
-/// and is only called when a browser holds the mic.
+/// A browser stream in the process of a call in `alerted` (the calls already
+/// prompted for) is that call for as long as the browser holds the mic.
+/// Window titles only classify new browser streams: `window_titles` lists
+/// `(pid, title)` of visible windows, is only called when there is one, and
+/// when it cannot (`None`) those streams are skipped this scan. `parent_of`
+/// walks the process tree (Chrome captures in a child process of the window
+/// owner).
 fn linux_mic_meetings(
     pw_dump_json: &str,
     settings: &MeetingDetectionSettings,
     self_pid: u32,
     parent_of: &dyn Fn(u32) -> Option<u32>,
+    alerted: &[Detection],
     window_titles: &mut dyn FnMut() -> Option<Vec<(u32, String)>>,
 ) -> Option<Vec<Detection>> {
     let holders = parse_pw_dump_mic_holders(pw_dump_json)?;
@@ -602,20 +613,27 @@ fn linux_mic_meetings(
     let process_name = |h: &MicHolder| if h.binary.is_empty() { h.app_name.clone() } else { h.binary.clone() };
 
     let mut found = Vec::new();
-    let mut browsers: Vec<&MicHolder> = Vec::new();
+    let mut new_browsers: Vec<&MicHolder> = Vec::new();
     for holder in &candidates {
         let matches = |kw: &str| process_matches_keyword(&holder.binary, kw) || process_matches_keyword(&holder.app_name, kw);
         if let Some(kw) = keywords.iter().find(|kw| matches(kw)) {
             push_detection(&mut found, Detection::new(friendly_name(kw), process_name(holder), holder.evidence()));
         } else if BROWSER_KEYWORDS.iter().any(|kw| matches(kw)) {
-            browsers.push(holder);
+            let process = process_name(holder);
+            let mut calls = alerted.iter().filter(|call| call.process == process).peekable();
+            if calls.peek().is_none() {
+                new_browsers.push(holder);
+            }
+            for call in calls {
+                push_detection(&mut found, Detection::new(call.app.clone(), process.clone(), holder.evidence()));
+            }
         }
     }
-    if browsers.is_empty() {
+    if new_browsers.is_empty() {
         return Some(found);
     }
-    let windows = window_titles()?;
-    for holder in browsers {
+    let Some(windows) = window_titles() else { return Some(found) };
+    for holder in new_browsers {
         // Without a PID the stream cannot be tied to a window; stay silent.
         let Some(pid) = holder.pid else { continue };
         let mut lineage = vec![pid];
@@ -765,6 +783,7 @@ fn x11_window_titles(run: RunHelper, budget: std::time::Duration) -> Option<Vec<
 fn linux_scan(
     settings: &MeetingDetectionSettings,
     sys: &sysinfo::System,
+    alerted: &[Detection],
     run: RunHelper,
 ) -> std::io::Result<Option<Vec<Detection>>> {
     let json = match run("pw-dump", &[], std::time::Duration::from_secs(5))? {
@@ -777,7 +796,7 @@ fn linux_scan(
             .map(|p| p.as_u32())
     };
     let mut window_titles = || x11_window_titles(run, std::time::Duration::from_secs(2));
-    Ok(linux_mic_meetings(&json, settings, std::process::id(), &parent_of, &mut window_titles))
+    Ok(linux_mic_meetings(&json, settings, std::process::id(), &parent_of, alerted, &mut window_titles))
 }
 
 
@@ -906,6 +925,26 @@ impl DetectionTracker {
         events
     }
 
+    /// A scan that got no snapshot. Nothing is known about any call, so no
+    /// timer runs across it: pending calls start their dwell over, and alerted
+    /// calls (which stay alerted) their end grace.
+    fn unknown_scan(&mut self) {
+        self.pending.clear();
+        for call in &mut self.alerted {
+            call.missing_since = None;
+        }
+    }
+
+    /// The call `app` in `process` was prompted for and has not ended.
+    fn is_alerted(&self, app: &str, process: &str) -> bool {
+        self.alerted.iter().any(|call| call.detection.app == app && call.detection.process == process)
+    }
+
+    /// The calls prompted for and not yet ended.
+    fn alerted_calls(&self) -> Vec<Detection> {
+        self.alerted.iter().map(|call| call.detection.clone()).collect()
+    }
+
     /// Time left before a pending mic detection may prompt, so the monitor
     /// can re-scan then instead of waiting a full poll interval.
     fn dwell_remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
@@ -914,6 +953,13 @@ impl DetectionTracker {
             .map(|(_, since)| self.start_dwell.saturating_sub(now.duration_since(*since)))
             .min()
     }
+}
+
+/// Whether the call `app` in `process` is still going, from the monitor's
+/// tracker. Before the first scan with a snapshot (`None`) nothing is known,
+/// so every call counts as live.
+fn call_live(tracker: Option<&DetectionTracker>, app: &str, process: &str) -> bool {
+    tracker.map_or(true, |tracker| tracker.is_alerted(app, process))
 }
 
 /// Does a process name match a meeting-app keyword?
@@ -1042,7 +1088,15 @@ mod linux_mic_tests {
         settings: &MeetingDetectionSettings,
     ) -> Vec<Detection> {
         let mut titles = move || Some(windows.clone());
-        linux_mic_meetings(json, settings, SELF_PID, parent_of, &mut titles).unwrap_or_default()
+        linux_mic_meetings(json, settings, SELF_PID, parent_of, &[], &mut titles).unwrap_or_default()
+    }
+
+    /// Every call detected while `alerted` are the calls already prompted for;
+    /// `windows` is `None` when the window list could not be read.
+    fn detect_tracked(json: &str, alerted: &[Detection], windows: Option<Vec<(u32, String)>>) -> Vec<Detection> {
+        let mut titles = move || windows.clone();
+        linux_mic_meetings(json, &MeetingDetectionSettings::default(), SELF_PID, &no_parent, alerted, &mut titles)
+            .expect("the snapshot parses")
     }
 
     fn zoom_dump() -> String {
@@ -1129,6 +1183,66 @@ mod linux_mic_tests {
     fn browser_without_meeting_window_title_is_not_detected() {
         let windows = vec![(4242, "Voice memo recorder — Mozilla Firefox".to_string())];
         assert_eq!(detect(&firefox_dump(4242), windows), None);
+    }
+
+    fn meet(process: &str, evidence: Evidence) -> Detection {
+        Detection::new("Google Meet", process, evidence)
+    }
+
+    #[test]
+    fn an_alerted_browser_call_is_kept_while_the_browser_holds_the_mic() {
+        // The tab title changed (another tab in front): the mic stream is
+        // still the call that was prompted for.
+        let windows = vec![(4242, "Inbox - Mozilla Firefox".to_string())];
+        let alerted = [meet("firefox", Evidence::MicActive)];
+        assert_eq!(
+            detect_tracked(&firefox_dump(4242), &alerted, Some(windows)),
+            vec![meet("firefox", Evidence::MicActive)]
+        );
+    }
+
+    #[test]
+    fn an_alerted_browser_call_does_not_need_the_window_list() {
+        let alerted = [meet("firefox", Evidence::MicActive)];
+        let mut titles = || -> Option<Vec<(u32, String)>> { panic!("no new browser stream to classify") };
+        let found = linux_mic_meetings(
+            &firefox_dump(4242),
+            &MeetingDetectionSettings::default(),
+            SELF_PID,
+            &no_parent,
+            &alerted,
+            &mut titles,
+        );
+        assert_eq!(found, Some(vec![meet("firefox", Evidence::MicActive)]));
+    }
+
+    #[test]
+    fn an_alerted_browser_call_ends_when_the_browser_releases_the_mic() {
+        let alerted = [meet("firefox", Evidence::MicActive)];
+        assert_eq!(detect_tracked(&dump(vec![]), &alerted, None), vec![]);
+    }
+
+    #[test]
+    fn two_alerted_calls_in_one_browser_are_both_kept() {
+        let zoom_web = Detection::new("Zoom", "firefox", Evidence::MicActive);
+        let alerted = [meet("firefox", Evidence::MicActive), zoom_web.clone()];
+        assert_eq!(detect_tracked(&firefox_dump(4242), &alerted, None), alerted.to_vec());
+    }
+
+    #[test]
+    fn without_the_window_list_new_browser_calls_are_skipped_and_native_calls_kept() {
+        let mut objects: Vec<serde_json::Value> = serde_json::from_str(&firefox_dump(4242)).unwrap();
+        objects.push(zoom_stream());
+        assert_eq!(
+            detect_tracked(&dump(objects), &[], None),
+            vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]
+        );
+    }
+
+    #[test]
+    fn an_alerted_native_call_does_not_claim_a_browser_stream() {
+        let alerted = [Detection::new("Zoom", "zoom", Evidence::MicActive)];
+        assert_eq!(detect_tracked(&firefox_dump(4242), &alerted, Some(vec![])), vec![]);
     }
 
     #[test]
@@ -1404,7 +1518,7 @@ mod helper_timeout_tests {
 /// The Linux scan with stand-ins for `pw-dump`, `xprop` and `wmctrl`.
 #[cfg(all(test, target_os = "linux"))]
 mod linux_scan_tests {
-    use super::{linux_scan, x11_window_titles, Detection, MeetingDetectionSettings};
+    use super::{linux_scan, x11_window_titles, Detection, Evidence, MeetingDetectionSettings};
     use std::time::{Duration, Instant};
 
     /// The scan when `pw-dump` printed `pw_dump` (`None`: it failed or timed out).
@@ -1414,7 +1528,7 @@ mod linux_scan_tests {
             assert_eq!(program, "pw-dump", "nothing else runs when no browser holds the mic");
             Ok(pw_dump.map(str::to_string))
         };
-        linux_scan(&MeetingDetectionSettings::default(), &sys, &run).expect("pw-dump started")
+        linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).expect("pw-dump started")
     }
 
     #[test]
@@ -1435,24 +1549,37 @@ mod linux_scan_tests {
     }
 
     /// A browser holding the mic is a call only with a meeting window: when
-    /// the window list could not be read in time, the scan knows nothing.
+    /// the window list could not be read in time, a new browser stream is
+    /// skipped, and the calls that need no window are still reported.
     #[test]
-    fn a_browser_call_whose_windows_were_not_read_in_time_is_no_snapshot() {
-        let firefox = serde_json::json!([{
-            "id": 80,
-            "type": "PipeWire:Interface:Node",
-            "info": { "state": "running", "props": {
-                "media.class": "Stream/Input/Audio",
-                "application.name": "Firefox",
-                "application.process.binary": "firefox",
-                "application.process.id": 4242
-            }}
-        }])
+    fn a_browser_stream_whose_windows_were_not_read_in_time_is_skipped() {
+        let streams = serde_json::json!([
+            {
+                "id": 80,
+                "type": "PipeWire:Interface:Node",
+                "info": { "state": "running", "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "Firefox",
+                    "application.process.binary": "firefox",
+                    "application.process.id": 4242
+                }}
+            },
+            {
+                "id": 81,
+                "type": "PipeWire:Interface:Node",
+                "info": { "state": "running", "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "ZOOM VoiceEngine",
+                    "application.process.binary": "zoom",
+                    "application.process.id": 31337
+                }}
+            }
+        ])
         .to_string();
         let sys = sysinfo::System::new();
         let run = move |program: &str, args: &[&str], timeout: Duration| -> std::io::Result<Option<String>> {
             match (program, args.first().copied()) {
-                ("pw-dump", _) => Ok(Some(firefox.clone())),
+                ("pw-dump", _) => Ok(Some(streams.clone())),
                 ("xprop", Some("-root")) => Ok(Some("_NET_CLIENT_LIST(WINDOW): window id # 0x1, 0x2\n".into())),
                 // The X server stops answering.
                 _ => {
@@ -1461,8 +1588,8 @@ mod linux_scan_tests {
                 }
             }
         };
-        let scan = linux_scan(&MeetingDetectionSettings::default(), &sys, &run).unwrap();
-        assert_eq!(scan, None);
+        let scan = linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).unwrap();
+        assert_eq!(scan, Some(vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]));
     }
 
     #[test]
@@ -1528,7 +1655,7 @@ mod linux_live_tests {
 /// Start dwell and end grace, independent of the platform scan.
 #[cfg(test)]
 mod tracker_tests {
-    use super::{Detection, DetectionTracker, Evidence, TrackerEvent};
+    use super::{call_live, Detection, DetectionTracker, Evidence, TrackerEvent};
     use std::time::{Duration, Instant};
 
     fn zoom(evidence: Evidence) -> Detection {
@@ -1722,6 +1849,54 @@ mod tracker_tests {
     }
 
     #[test]
+    fn an_unknown_scan_does_not_carry_the_start_dwell() {
+        let t0 = Instant::now();
+        let mut t = tracker();
+        assert_eq!(t.observe(&[zoom(MicActive)], t0), vec![]);
+        t.unknown_scan();
+        // Seen at 0 s and 12 s with nothing known between: not 10 s of call.
+        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(12)), vec![]);
+        assert_eq!(t.dwell_remaining(t0 + secs(12)), Some(secs(10)));
+    }
+
+    #[test]
+    fn an_unknown_scan_does_not_count_toward_the_end_grace() {
+        let t0 = Instant::now();
+        let mut t = DetectionTracker::new(Duration::ZERO, secs(10));
+        assert_eq!(t.observe(&[zoom(MicActive)], t0), detected(zoom(MicActive)));
+        assert_eq!(t.observe(&[], t0 + secs(1)), vec![]);
+        t.unknown_scan();
+        // Missed at 1 s and 12 s with nothing known between: the grace
+        // starts again at 12 s, and the call stays live meanwhile.
+        assert_eq!(t.observe(&[], t0 + secs(12)), vec![]);
+        assert!(t.is_alerted("Zoom", "zoom"));
+        assert_eq!(t.observe(&[], t0 + secs(21)), vec![]);
+        assert_eq!(t.observe(&[], t0 + secs(22)), vec![ended("Zoom", "zoom")]);
+    }
+
+    #[test]
+    fn a_call_is_live_from_its_prompt_until_it_ends() {
+        let t0 = Instant::now();
+        let mut t = DetectionTracker::new(secs(10), secs(10));
+        t.observe(&[zoom(MicActive)], t0);
+        assert!(!t.is_alerted("Zoom", "zoom"), "dwelling: not prompted yet");
+        t.observe(&[zoom(MicActive)], t0 + secs(10));
+        assert!(t.is_alerted("Zoom", "zoom"));
+        assert!(!t.is_alerted("Slack", "zoom"), "another app in the same process");
+        t.observe(&[], t0 + secs(15));
+        assert!(t.is_alerted("Zoom", "zoom"), "inside the end grace");
+        t.observe(&[], t0 + secs(25));
+        assert!(!t.is_alerted("Zoom", "zoom"), "ended");
+    }
+
+    #[test]
+    fn before_the_first_snapshot_every_call_counts_as_live() {
+        assert!(call_live(None, "Zoom", "zoom"));
+        let t = tracker();
+        assert!(!call_live(Some(&t), "Zoom", "zoom"));
+    }
+
+    #[test]
     fn two_calls_at_once_are_both_prompted_and_kept() {
         let t0 = Instant::now();
         let mut t = DetectionTracker::new(Duration::ZERO, secs(10));
@@ -1762,8 +1937,6 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
 
     tauri::async_runtime::spawn(async move {
         log::info!("🔍 Meeting detection monitor started");
-        // Prompts once per meeting rather than every tick (see DetectionTracker).
-        let mut tracker = DetectionTracker::for_monitor();
 
         // Give the loop a moment before the first heavy scan.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1778,15 +1951,29 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
             }
 
             let scan_settings = current.clone();
-            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_apps(&scan_settings)).await {
+            let alerted = TRACKER.lock().unwrap().as_ref().map(DetectionTracker::alerted_calls).unwrap_or_default();
+            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_apps(&scan_settings, &alerted)).await {
                 Ok(scan) => scan,
                 Err(error) => { log::warn!("Meeting detection scan failed: {error}"); None }
             };
             if MONITOR_GENERATION.load(Ordering::SeqCst) != generation { break; }
             let now = std::time::Instant::now();
-            // A scan without a snapshot says nothing about any call: it must
-            // not count toward a call's end (and so stop its recording).
-            let events = scan.map(|scan| tracker.observe(&scan, now)).unwrap_or_default();
+            // Prompts once per meeting rather than every tick (see
+            // DetectionTracker). A scan without a snapshot says nothing about
+            // any call: it neither starts nor ends one.
+            let (events, dwell_remaining) = {
+                let mut tracker = TRACKER.lock().unwrap();
+                let events = match scan {
+                    Some(scan) => tracker.get_or_insert_with(DetectionTracker::for_monitor).observe(&scan, now),
+                    None => {
+                        if let Some(tracker) = tracker.as_mut() {
+                            tracker.unknown_scan();
+                        }
+                        Vec::new()
+                    }
+                };
+                (events, tracker.as_ref().and_then(|tracker| tracker.dwell_remaining(now)))
+            };
             for event in events {
                 match event {
                     TrackerEvent::Detected(detection) => {
@@ -1812,8 +1999,7 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
             // While a mic detection is dwelling, re-check when the dwell is due
             // instead of a full poll interval later.
             let interval = std::time::Duration::from_secs(current.interval_secs.clamp(3, 3600));
-            let sleep = tracker
-                .dwell_remaining(now)
+            let sleep = dwell_remaining
                 .map_or(interval, |remaining| remaining.clamp(std::time::Duration::from_secs(1), interval));
             tokio::time::sleep(sleep).await;
         }
@@ -1874,6 +2060,14 @@ pub async fn set_meeting_detection_settings<R: Runtime>(
 pub async fn start_meeting_detection<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     start_monitor(&app);
     Ok(())
+}
+
+/// Whether the detected call `app` in `process` is still going: prompted for
+/// and not ended. A recording started for a call asks this, so a call that
+/// ended before its recording was tied to it is not recorded.
+#[tauri::command]
+pub async fn meeting_call_live(app: String, process: String) -> Result<bool, String> {
+    Ok(call_live(TRACKER.lock().unwrap().as_ref(), &app, &process))
 }
 
 /// Manually stop the monitor.
