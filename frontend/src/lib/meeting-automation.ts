@@ -6,8 +6,12 @@
  *
  * The recorder owns the start and stop sequences, so the hand-off between the
  * detection events (in the root layout) and the recorder goes through
- * sessionStorage, which survives the page change to the recorder.
+ * sessionStorage, which survives the page change to the recorder. Whether the
+ * call is still going is the detector's to say (`meeting_call_live`), so a
+ * call that ends during the hand-off is not tracked here.
  */
+
+import { invoke } from '@tauri-apps/api/core';
 
 const PENDING_KEY = 'labsAutoStartPending';
 const ACTIVE_KEY = 'labsAutoRecordingProcess';
@@ -21,6 +25,27 @@ export interface AutomatedCall {
   app: string;
   /** Process the detector matched, e.g. "Zoom.exe". */
   process: string;
+}
+
+/**
+ * One detected call: the same app in the same process, as the detector
+ * tracks it. The process alone is not enough: Linux reports Electron apps
+ * (Teams, Slack) by the same process name.
+ */
+export function sameCall(a: AutomatedCall, b: AutomatedCall): boolean {
+  return a.app === b.app && a.process === b.process;
+}
+
+function askDetector(call: AutomatedCall): Promise<boolean> {
+  return invoke<boolean>('meeting_call_live', { app: call.app, process: call.process });
+}
+
+/**
+ * Whether the detector still tracks this call (prompted for, not ended). An
+ * unanswered query counts as live, like the detector before its first scan.
+ */
+export function meetingCallLive(call: AutomatedCall, ask = askDetector): Promise<boolean> {
+  return ask(call).catch(() => true);
 }
 
 function read(key: string): string | null {
@@ -80,6 +105,15 @@ export function takeAutomatedStart(): AutomatedCall | null {
 export function beginAutomatedRecording(call: AutomatedCall) {
   writeKey(ACTIVE_KEY, JSON.stringify(call));
   window.dispatchEvent(new Event(AUTOMATION_CHANGED_EVENT));
+}
+
+/**
+ * Detection reports `ended` as over. Returns the call whose recording
+ * automation should stop now, or null.
+ */
+export function automatedCallEnded(ended: AutomatedCall): AutomatedCall | null {
+  const active = automatedRecording();
+  return active && sameCall(active, ended) ? active : null;
 }
 
 /** The call the running recording stops with, if automation started it. */

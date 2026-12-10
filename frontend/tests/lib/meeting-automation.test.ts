@@ -15,14 +15,19 @@ Object.assign(globalThis, {
 });
 
 const {
+  automatedCallEnded,
   automatedRecording,
   beginAutomatedRecording,
   endAutomatedRecording,
   markAutomatedStart,
+  meetingCallLive,
   takeAutomatedStart,
 } = await import('../../src/lib/meeting-automation.ts');
 
 const zoom = { app: 'Zoom', process: 'Zoom.exe' };
+// Two Electron apps: Linux reports both with the process name "electron".
+const teams = { app: 'Microsoft Teams', process: 'electron' };
+const slack = { app: 'Slack', process: 'electron' };
 
 describe('meeting automation hand-off', () => {
   beforeEach(() => {
@@ -53,6 +58,28 @@ describe('meeting automation hand-off', () => {
   test('reads the bare process name that #38 stored', () => {
     store.set('labsAutoRecordingProcess', 'Teams.exe');
     assert.deepEqual(automatedRecording(), { app: 'Teams.exe', process: 'Teams.exe' });
+  });
+
+  test('the recording stops for its own call only, not another call of the same process', () => {
+    beginAutomatedRecording(teams);
+    assert.equal(automatedCallEnded(slack), null);
+    assert.deepEqual(automatedRecording(), teams);
+    assert.deepEqual(automatedCallEnded(teams), teams);
+  });
+
+  test('a call is live only while the detector still tracks it', async () => {
+    const asked: unknown[] = [];
+    const tracked = async (call: { app: string; process: string }) => {
+      asked.push(call);
+      return call.app === 'Zoom';
+    };
+    assert.equal(await meetingCallLive(zoom, tracked), true);
+    assert.equal(await meetingCallLive(teams, tracked), false);
+    assert.deepEqual(asked, [zoom, teams]);
+  });
+
+  test('an unanswered liveness query counts as live, like the detector before its first scan', async () => {
+    assert.equal(await meetingCallLive(zoom, async () => { throw new Error('no such command'); }), true);
   });
 
   test('ending with nothing running announces nothing', () => {
