@@ -513,6 +513,21 @@ fn is_monitor_or_meter_stream(props: &serde_json::Value) -> bool {
     })
 }
 
+/// Whether a `pw-dump` snapshot has any audio node (device or stream), that
+/// is, whether PipeWire is the audio server. `None` when it does not parse.
+#[cfg(target_os = "linux")]
+fn pw_dump_has_audio_node(json: &str) -> Option<bool> {
+    let objects: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    Some(objects.iter().any(|object| {
+        object.get("type").and_then(|t| t.as_str()) == Some("PipeWire:Interface:Node")
+            && object
+                .get("info")
+                .and_then(|info| info.get("props"))
+                .and_then(|props| json_prop_str(props, "media.class"))
+                .is_some_and(|class| class.split('/').any(|part| part == "Audio"))
+    }))
+}
+
 /// Parse `pw-dump` output into the applications holding mic capture streams.
 /// `None` means the output is not a `pw-dump` object array.
 #[cfg(any(target_os = "linux", test))]
@@ -673,10 +688,33 @@ fn parse_xprop_window(out: &str) -> Option<(u32, String)> {
             pid = rest.trim().parse::<u32>().ok();
         } else if let Some(rest) = line.strip_prefix("_NET_WM_NAME(UTF8_STRING) = ") {
             let quoted = rest.trim().strip_prefix('"').and_then(|r| r.strip_suffix('"'))?;
-            title = Some(quoted.replace("\\\"", "\"").replace("\\\\", "\\"));
+            title = Some(unescape_xprop(quoted));
         }
     }
     Some((pid?, title?))
+}
+
+/// Undo xprop's quoting of a string value: `\"`, `\\`, `\n`, and `\ooo`
+/// octal bytes, which xprop prints for non-ASCII text when the locale is not
+/// UTF-8 (for example when the app runs with `LANG` unset).
+#[cfg(any(target_os = "linux", test))]
+fn unescape_xprop(quoted: &str) -> String {
+    let bytes = quoted.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 == bytes.len() {
+            out.push(bytes[i]);
+            i += 1;
+        } else if let Some(octal) = bytes.get(i + 1..i + 4).filter(|d| d.iter().all(|b| (b'0'..=b'7').contains(b))) {
+            out.push(octal.iter().fold(0u8, |byte, digit| byte.wrapping_mul(8).wrapping_add(digit - b'0')));
+            i += 4;
+        } else {
+            out.push(if bytes[i + 1] == b'n' { b'\n' } else { bytes[i + 1] });
+            i += 2;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `(pid, title)` from `wmctrl -lp` (`<id> <desktop> <pid> <host> <title>`).
@@ -699,8 +737,8 @@ fn parse_wmctrl_windows(out: &str) -> Vec<(u32, String)> {
 /// X server must not stall the monitor loop. The deadline covers both the
 /// output and the exit: a helper still running at the deadline is killed and
 /// reaped, even one that has already closed its stdout. `Ok(None)` when it
-/// failed or ran out of time; `Err` only when it cannot be spawned (not
-/// installed).
+/// ran and failed; `Err` of kind `TimedOut` when it ran out of time; any other
+/// `Err` when it cannot be spawned (not installed).
 #[cfg(target_os = "linux")]
 fn run_with_timeout(
     program: &str,
@@ -739,10 +777,11 @@ fn run_with_timeout(
             }
         }
     };
-    Ok(match (output, status) {
-        (Some(buf), Some(status)) if status.success() => Some(String::from_utf8_lossy(&buf).into_owned()),
-        _ => None,
-    })
+    match (output, status) {
+        (Some(buf), Some(status)) if status.success() => Ok(Some(String::from_utf8_lossy(&buf).into_owned())),
+        (Some(_), Some(_)) => Ok(None),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{program} ran past {timeout:?}"))),
+    }
 }
 
 /// Runs a helper binary with a deadline: `run_with_timeout`, or a test's stand-in.
@@ -807,9 +846,11 @@ fn x11_window_titles(run: RunHelper, budget: std::time::Duration) -> WindowTitle
 }
 
 /// Linux scan through `run` (`run_with_timeout` in the app). `Ok(None)` when
-/// `pw-dump` failed, timed out or printed no snapshot: no evidence either way,
-/// so it neither starts nor ends a call. `Err` when `pw-dump` cannot be
-/// started (no PipeWire): the caller falls back to process names.
+/// `pw-dump` timed out or printed no snapshot: no evidence either way, so it
+/// neither starts nor ends a call. `Err` when PipeWire is not the audio
+/// server: `pw-dump` cannot be started (not installed), fails (no PipeWire
+/// daemon answers), or lists no audio node (PipeWire running for screen
+/// sharing only, beside PulseAudio). The caller then uses process names.
 #[cfg(target_os = "linux")]
 fn linux_scan(
     settings: &MeetingDetectionSettings,
@@ -817,10 +858,17 @@ fn linux_scan(
     alerted: &[Detection],
     run: RunHelper,
 ) -> std::io::Result<Option<Vec<Detection>>> {
-    let json = match run("pw-dump", &[], std::time::Duration::from_secs(5))? {
-        Some(json) => json,
-        None => return Ok(None),
+    let json = match run("pw-dump", &[], std::time::Duration::from_secs(5)) {
+        Ok(Some(json)) => json,
+        Ok(None) => return Err(std::io::Error::other("pw-dump could not reach PipeWire")),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
+        Err(error) => return Err(error),
     };
+    match pw_dump_has_audio_node(&json) {
+        None => return Ok(None),
+        Some(false) => return Err(std::io::Error::other("PipeWire manages no audio")),
+        Some(true) => {}
+    }
     let parent_of = |pid: u32| {
         sys.process(sysinfo::Pid::from_u32(pid))
             .and_then(|p| p.parent())
@@ -1540,6 +1588,17 @@ mod linux_mic_tests {
     }
 
     #[test]
+    fn xprop_octal_escapes_from_a_non_utf8_locale_are_decoded() {
+        // `LC_ALL=C xprop` prints Chrome's in-call title with the en dash as
+        // octal bytes (seen against Xvfb with xprop 1.2.8).
+        let props = "_NET_WM_PID(CARDINAL) = 4242\n_NET_WM_NAME(UTF8_STRING) = \"Meet \\342\\200\\223 fsn-hkkv-hay \\\\ \\\"x\\\" - Google Chrome\"\n";
+        assert_eq!(
+            parse_xprop_window(props),
+            Some((4242, "Meet – fsn-hkkv-hay \\ \"x\" - Google Chrome".to_string()))
+        );
+    }
+
+    #[test]
     fn parses_wmctrl_window_list() {
         let out = "0x01e00003  0 4242   host Meet - abc-defg-hij — Mozilla Firefox\n0x02400004 -1 0      host Desktop\nbad line\n";
         assert_eq!(
@@ -1564,18 +1623,24 @@ mod helper_timeout_tests {
     #[test]
     fn helper_that_closes_stdout_then_stalls_is_killed_at_the_deadline() {
         let started = Instant::now();
-        let out = run_with_timeout("sh", &["-c", "exec >&-; exec sleep 30"], Duration::from_millis(500)).unwrap();
+        let out = run_with_timeout("sh", &["-c", "exec >&-; exec sleep 30"], Duration::from_millis(500));
         let elapsed = started.elapsed();
-        assert_eq!(out, None, "a helper that never exits gives no result");
+        assert_eq!(out.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut), "a timeout, not a failure");
         assert!(elapsed < Duration::from_secs(5), "returned after {elapsed:?}");
     }
 
     #[test]
     fn helper_that_holds_stdout_open_is_killed_at_the_deadline() {
         let started = Instant::now();
-        let out = run_with_timeout("sh", &["-c", "exec sleep 30"], Duration::from_millis(500)).unwrap();
-        assert_eq!(out, None);
+        let out = run_with_timeout("sh", &["-c", "exec sleep 30"], Duration::from_millis(500));
+        assert_eq!(out.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut), "a timeout, not a failure");
         assert!(started.elapsed() < Duration::from_secs(5), "returned after {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_helper_that_fails_gives_no_output() {
+        let out = run_with_timeout("sh", &["-c", "echo partial; exit 3"], Duration::from_secs(5)).unwrap();
+        assert_eq!(out, None);
     }
 }
 
@@ -1585,31 +1650,63 @@ mod linux_scan_tests {
     use super::{linux_scan, x11_window_titles, Detection, Evidence, MeetingDetectionSettings, WindowTitles};
     use std::time::{Duration, Instant};
 
-    /// The scan when `pw-dump` printed `pw_dump` (`None`: it failed or timed out).
-    fn scan_with(pw_dump: Option<&'static str>) -> Option<Vec<Detection>> {
+    /// The scan when `pw-dump` printed `pw_dump`.
+    fn scan_with(pw_dump: &'static str) -> Option<Vec<Detection>> {
         let sys = sysinfo::System::new();
         let run = move |program: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> {
             assert_eq!(program, "pw-dump", "nothing else runs when no browser holds the mic");
-            Ok(pw_dump.map(str::to_string))
+            Ok(Some(pw_dump.to_string()))
         };
-        linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).expect("pw-dump started")
+        linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).expect("PipeWire is the audio server")
+    }
+
+    fn scan_result(pw_dump: std::io::Result<Option<String>>) -> std::io::Result<Option<Vec<Detection>>> {
+        let sys = sysinfo::System::new();
+        let pw_dump = std::sync::Mutex::new(Some(pw_dump));
+        let run = move |_: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> {
+            pw_dump.lock().unwrap().take().expect("pw-dump runs once")
+        };
+        linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run)
+    }
+
+    /// `pw-dump` installed but no PipeWire daemon: it exits non-zero at once
+    /// (`can't connect: Host is down`, status 255). That is no PipeWire, so
+    /// the caller uses process names, not an unknown scan every time.
+    #[test]
+    fn a_pw_dump_that_ran_and_failed_means_no_pipewire() {
+        assert!(scan_result(Ok(None)).is_err());
     }
 
     #[test]
-    fn a_failed_or_timed_out_pw_dump_is_no_snapshot() {
-        assert_eq!(scan_with(None), None);
+    fn a_timed_out_pw_dump_is_an_unknown_scan() {
+        let timed_out = std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline");
+        assert_eq!(scan_result(Err(timed_out)).unwrap(), None);
+    }
+
+    /// PipeWire running for screen sharing only, beside PulseAudio: it has no
+    /// audio node at all, so it says nothing about who holds the mic.
+    #[test]
+    fn a_snapshot_without_audio_nodes_means_pipewire_is_not_the_audio_server() {
+        let json = serde_json::json!([
+            { "id": 0, "type": "PipeWire:Interface:Core", "info": { "props": {} } },
+            { "id": 30, "type": "PipeWire:Interface:Client", "info": { "props": { "application.name": "xdg-desktop-portal" } } },
+            { "id": 40, "type": "PipeWire:Interface:Node", "info": { "props": { "media.class": "Video/Source", "node.name": "v4l2_input" } } }
+        ]);
+        assert!(scan_result(Ok(Some(json.to_string()))).is_err());
     }
 
     #[test]
     fn unparseable_pw_dump_output_is_no_snapshot() {
         for out in ["", "not json", "{\"id\": 1}", "[{\"id\": 1,"] {
-            assert_eq!(scan_with(Some(out)), None, "{out:?}");
+            assert_eq!(scan_with(out), None, "{out:?}");
         }
     }
 
     #[test]
     fn a_snapshot_without_mic_holders_is_an_empty_scan() {
-        assert_eq!(scan_with(Some("[]")), Some(vec![]));
+        let speakers_only = r#"[{"id": 50, "type": "PipeWire:Interface:Node",
+            "info": {"props": {"media.class": "Audio/Sink", "node.name": "alsa_output.pci-0000_00_1f.3.analog-stereo"}}}]"#;
+        assert_eq!(scan_with(speakers_only), Some(vec![]));
     }
 
     /// A browser holding the mic is a call only with a meeting window: when
@@ -1846,6 +1943,25 @@ mod tracker_tests {
     }
 
     use Evidence::{MicActive, MicIdle, Process};
+
+    /// The only test that touches the monitor's global tracker.
+    #[tokio::test]
+    async fn stopping_detection_forgets_the_calls_it_prompted_for() {
+        let t0 = Instant::now();
+        let mut monitor = DetectionTracker::for_monitor();
+        assert_eq!(monitor.observe(&[zoom(Process)], t0), detected(zoom(Process)));
+        *super::TRACKER.lock().unwrap() = Some(monitor);
+
+        super::stop_meeting_detection().await.unwrap();
+
+        // Re-enabled later while Zoom is in a (new) call: it is prompted for.
+        let events = super::TRACKER
+            .lock()
+            .unwrap()
+            .get_or_insert_with(DetectionTracker::for_monitor)
+            .observe(&[zoom(Process)], t0 + secs(3600));
+        assert_eq!(events, detected(zoom(Process)));
+    }
 
     #[test]
     fn mic_detection_waits_for_the_start_dwell() {
@@ -2140,13 +2256,15 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
                 Ok(scan) => scan,
                 Err(error) => { log::warn!("Meeting detection scan failed: {error}"); None }
             };
-            if MONITOR_GENERATION.load(Ordering::SeqCst) != generation { break; }
             let now = std::time::Instant::now();
             // Prompts once per meeting rather than every tick (see
             // DetectionTracker). A scan without a snapshot says nothing about
             // any call: it neither starts nor ends one.
             let (events, dwell_remaining) = {
                 let mut tracker = TRACKER.lock().unwrap();
+                // Checked under the lock: a stopped loop must not refill the
+                // tracker that `stop_monitor` cleared.
+                if MONITOR_GENERATION.load(Ordering::SeqCst) != generation { break; }
                 let events = match scan {
                     Some(scan) => tracker.get_or_insert_with(DetectionTracker::for_monitor).observe(&scan, now),
                     None => {
@@ -2234,9 +2352,18 @@ pub async fn set_meeting_detection_settings<R: Runtime>(
     if settings.enabled {
         start_monitor(&app);
     } else {
-        MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst);
+        stop_monitor();
     }
     Ok(())
+}
+
+/// Stop the monitor and forget the calls it prompted for, so detection turned
+/// on again later prompts for the calls it then finds. A restart with new
+/// settings (`start_monitor`) keeps them.
+fn stop_monitor() {
+    let mut tracker = TRACKER.lock().unwrap();
+    MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst);
+    *tracker = None;
 }
 
 /// Manually (re)start the monitor using current settings.
@@ -2257,6 +2384,6 @@ pub async fn meeting_call_live(app: String, process: String) -> Result<bool, Str
 /// Manually stop the monitor.
 #[tauri::command]
 pub async fn stop_meeting_detection() -> Result<(), String> {
-    MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst);
+    stop_monitor();
     Ok(())
 }

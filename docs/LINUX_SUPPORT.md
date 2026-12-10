@@ -82,6 +82,8 @@ microphone:
   like a meeting (Google Meet, including in-call `Meet – abc-defg-hij`, Zoom,
   Teams, Slack huddle). Titles come from `xprop`, else `wmctrl -lp`, read only
   when an unclassified browser stream exists, within one two-second deadline.
+  xprop's octal escapes (non-ASCII titles under a non-UTF-8 locale) are
+  decoded.
   Once prompted, a browser call lasts as long as that browser holds the
   microphone, whichever tab is in front; it ends when the browser releases it.
 - `DetectionTracker` requires a new microphone call to persist 10 seconds
@@ -96,11 +98,14 @@ microphone:
 
 Degradation is logged once per run:
 
-- No `pw-dump` on `PATH` (no PipeWire): process-name matching, as before this
-  change. Labs auto-start then has no active-media signal.
-- `pw-dump` failing or exceeding its five-second deadline: the scan is
-  unknown. It neither starts nor ends a call, and restarts pending dwell and
-  end-grace timers rather than counting time across it.
+- PipeWire is not the audio server: no `pw-dump` on `PATH`, `pw-dump` exiting
+  with an error (no PipeWire daemon answers), or a snapshot with no audio node
+  (PipeWire running for screen sharing only, beside PulseAudio). Then
+  process-name matching, as before this change, and Labs auto-start has no
+  active-media signal.
+- `pw-dump` exceeding its five-second deadline, or printing no snapshot: the
+  scan is unknown. It neither starts nor ends a call, and restarts pending
+  dwell and end-grace timers rather than counting time across it.
 - No `xprop`/`wmctrl`, or no X server answering (a Wayland session without
   XWayland): browser calls are not detected; meeting apps still are. A window
   lookup past its deadline skips new browser streams for that scan only. X11
