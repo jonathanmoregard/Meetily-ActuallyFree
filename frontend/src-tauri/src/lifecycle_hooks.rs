@@ -214,7 +214,11 @@ pub async fn run_hook(hook: &HookCommand, payload: &HookPayload) -> HookRun {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(folder) = payload.meeting.as_ref().and_then(|meeting| meeting.folder.as_ref()) {
-        command.current_dir(folder).env("MEETILY_MEETING_DIR", folder);
+        command.env("MEETILY_MEETING_DIR", folder);
+        // A discarded short take has no folder any more; the hook still runs.
+        if folder.is_dir() {
+            command.current_dir(folder);
+        }
     }
     #[cfg(windows)]
     {
@@ -508,6 +512,22 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let run = run_hook(&hook(&["pwd", "-P"], 10), &recording_payload(&folder, "t")).await;
         assert_eq!(run.stdout.trim(), folder.canonicalize().unwrap().to_str().unwrap());
+    }
+
+    /// A take under ten seconds is discarded, folder included, possibly
+    /// before its queued `recording_stopped` hook starts. That hook still runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_runs_when_the_meeting_folder_is_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("Short take_2026");
+        let run = run_hook(
+            &hook(&["sh", "-c", "printf %s \"$MEETILY_MEETING_DIR\""], 10),
+            &recording_payload(&gone, "t"),
+        )
+        .await;
+        assert_eq!(run.outcome, HookOutcome::Exited { code: Some(0), success: true });
+        assert_eq!(run.stdout, gone.to_str().unwrap());
     }
 
     #[cfg(unix)]

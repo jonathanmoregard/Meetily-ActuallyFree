@@ -86,8 +86,10 @@ increases `schema_version`.
 | `MEETILY_HOOK_SCHEMA_VERSION` | `1` |
 | `MEETILY_MEETING_DIR` | The meeting folder; only set when there is one |
 
-**Working directory** is the meeting folder when there is one, otherwise
-Meetily's own working directory.
+**Working directory** is the meeting folder when it exists, otherwise
+Meetily's own working directory. A recording shorter than ten seconds is
+discarded with its folder, possibly before its `recording_stopped` hook runs;
+`MEETILY_MEETING_DIR` and `meeting.folder` still name it.
 
 ## Ordering, timeouts and failures
 
