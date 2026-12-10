@@ -57,6 +57,7 @@ pub mod openai;
 pub mod anthropic;
 pub mod groq;
 pub mod openrouter;
+pub mod lifecycle_hooks;
 pub mod live_assistant;
 pub mod meeting_detection;
 pub mod minibar;
