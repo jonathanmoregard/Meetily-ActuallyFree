@@ -18,7 +18,7 @@ use crate::notifications::commands::NotificationManagerState;
 use serde::{Deserialize, Serialize, Serializer};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -233,8 +233,8 @@ pub async fn run_hook(hook: &HookCommand, payload: &HookPayload) -> HookRun {
             }
         }
     };
-    let stdout = tokio::spawn(read_capped(child.stdout.take()));
-    let stderr = tokio::spawn(read_capped(child.stderr.take()));
+    let stdout = capture(child.stdout.take());
+    let stderr = capture(child.stderr.take());
     let stdin = child.stdin.take();
 
     let finished = tokio::time::timeout(Duration::from_secs(hook.timeout_secs), async {
@@ -258,28 +258,40 @@ pub async fn run_hook(hook: &HookCommand, payload: &HookPayload) -> HookRun {
     HookRun { outcome, duration, stdout: collect_output(stdout).await, stderr: collect_output(stderr).await }
 }
 
-async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
-    let mut kept = Vec::new();
-    let Some(mut pipe) = pipe else { return kept };
+/// One output stream of a hook, read in the background into `kept`.
+struct Capture {
+    kept: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
+
+fn capture<R: AsyncRead + Unpin + Send + 'static>(pipe: Option<R>) -> Capture {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let reader = tokio::spawn(read_capped(pipe, kept.clone()));
+    Capture { kept, reader }
+}
+
+async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>, kept: Arc<Mutex<Vec<u8>>>) {
+    let Some(mut pipe) = pipe else { return };
     let mut buffer = [0u8; 4096];
     while let Ok(read) = pipe.read(&mut buffer).await {
         if read == 0 {
             break;
         }
+        let mut kept = kept.lock().unwrap();
         let room = OUTPUT_LIMIT.saturating_sub(kept.len());
         kept.extend_from_slice(&buffer[..read.min(room)]);
     }
-    kept
 }
 
-async fn collect_output(mut reader: JoinHandle<Vec<u8>>) -> String {
-    match tokio::time::timeout(OUTPUT_GRACE, &mut reader).await {
-        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-        _ => {
-            reader.abort();
-            String::new()
-        }
+/// What the hook wrote. The reader gets `OUTPUT_GRACE` to reach end of file;
+/// if a process the hook started still holds the pipe, the reader is stopped
+/// and what it read so far is kept.
+async fn collect_output(mut capture: Capture) -> String {
+    if tokio::time::timeout(OUTPUT_GRACE, &mut capture.reader).await.is_err() {
+        capture.reader.abort();
     }
+    let kept = capture.kept.lock().unwrap();
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 /// Run `payload.event`'s hooks in config order, logging each run and passing a
@@ -548,6 +560,18 @@ mod tests {
         let run = run_hook(&hook(&["sh", "-c", "sleep 20 & echo launched"], 10), &recording_payload(dir.path(), "t")).await;
         assert_eq!(run.outcome, HookOutcome::Exited { code: Some(0), success: true });
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_written_before_a_background_child_holds_the_pipe_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_hook(
+            &hook(&["sh", "-c", "echo launched; echo warned >&2; sleep 20 &"], 10),
+            &recording_payload(dir.path(), "t"),
+        )
+        .await;
+        assert_eq!((run.stdout.as_str(), run.stderr.as_str()), ("launched\n", "warned\n"));
     }
 
     #[cfg(unix)]
