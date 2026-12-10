@@ -974,6 +974,12 @@ pub fn run() {
                 tauri::RunEvent::Exit => {
                     log::info!("Application exiting, cleaning up resources...");
                     tauri::async_runtime::block_on(async {
+                        // A recording still running gets its recording_stopped
+                        // hooks; every queued hook runs before the exit (each is
+                        // bounded by its timeout).
+                        audio::recording_commands::queue_stop_hooks_at_exit(_app_handle);
+                        lifecycle_hooks::finish_queued().await;
+
                         // Clean up database connection and checkpoint WAL
                         if let Some(app_state) = _app_handle.try_state::<state::AppState>() {
                             log::info!("Starting database cleanup...");

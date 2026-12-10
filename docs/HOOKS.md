@@ -100,6 +100,10 @@ discarded with its folder, possibly before its `recording_stopped` hook runs;
   `recording_stopped` hook therefore never starts before the
   `recording_started` hooks of the same recording have finished. A slow hook
   delays later hooks, up to its timeout.
+- Quitting Meetily while it records counts as a stop: the recording's
+  `recording_stopped` hooks are queued, and Meetily exits only once every
+  queued hook has run (each still bounded by its timeout). A crash or a kill
+  runs no hooks.
 - A hook that runs past `timeout_secs` is killed. Processes it started itself
   are not killed; a hook that starts a long-running program should detach it
   and redirect its output (`… >/dev/null 2>&1 &`).

@@ -232,6 +232,18 @@ fn hook_meeting_info(manager: &RecordingManager) -> MeetingInfo {
     MeetingInfo { title: manager.get_meeting_name(), folder: manager.get_meeting_folder() }
 }
 
+/// App exit with a recording still running: queue its `recording_stopped`
+/// hooks as a stop would, so the exit can wait for them. The stop guard is
+/// claimed and kept; the process is ending.
+pub fn queue_stop_hooks_at_exit<R: Runtime>(app: &AppHandle<R>) {
+    if IS_RECORDING.load(Ordering::SeqCst)
+        && IS_STOPPING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    {
+        let hook_meeting = RECORDING_MANAGER.lock().unwrap().as_ref().map(hook_meeting_info);
+        crate::lifecycle_hooks::fire(app, HookEvent::RecordingStopped, hook_meeting, None);
+    }
+}
+
 // ============================================================================
 // RECORDING COMMANDS
 // ============================================================================
