@@ -809,6 +809,7 @@ pub fn run() {
             meeting_detection::set_meeting_detection_settings,
             meeting_detection::start_meeting_detection,
             meeting_detection::stop_meeting_detection,
+            meeting_detection::meeting_call_live,
             diarization::diarization_models_available,
             diarization::diarization_model_directory,
             diarization::diarization_download_size,

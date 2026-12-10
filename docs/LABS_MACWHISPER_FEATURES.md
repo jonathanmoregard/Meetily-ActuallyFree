@@ -40,11 +40,16 @@ Windows browser meeting window titles alongside the existing process and
 NonPackaged lease checks. Blocking scans run in `spawn_blocking`, and a monitor
 generation prevents duplicate loops after settings changes. The detector emits
 `meeting-detected` with `active_media` and `meeting-ended` after 45 seconds of
-missing signals. Labs auto-start acts only on an active Windows media lease;
-process-only detection still prompts. The frontend stores ownership only after
+missing signals. `DetectionTracker` tracks each prompted call (app and process)
+on its own, so a second call appearing does not cancel the first call's
+`meeting-ended`; it survives monitor restarts. Labs auto-start acts only on an
+active Windows media lease; process-only detection still prompts. The frontend stores ownership only after
 a successful start and runs the usual stop/save workflow only for an owned
-recording. Enabling Labs meeting automation also enables the existing Detection
-monitor; switching Labs off leaves ordinary detection prompts available.
+recording, matched by app and process. Before and right after starting, the
+recorder asks `meeting_call_live` whether its call is still tracked: a call
+that ended during setup is not recorded, or its recording is stopped at once.
+Enabling Labs meeting automation also enables the existing Detection monitor;
+switching Labs off leaves ordinary detection prompts available.
 
 Windows [#76](https://github.com/TylerBuza/Meetily-ActuallyFree/issues/76):
 the ignore list applies to active mic/camera holders as well as running processes.

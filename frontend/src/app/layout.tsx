@@ -30,7 +30,7 @@ import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcess
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { loadLabsPreferences } from '@/lib/labs'
-import { automatedRecording, endAutomatedRecording, markAutomatedStart } from '@/lib/meeting-automation'
+import { automatedCallEnded, endAutomatedRecording, markAutomatedStart, type AutomatedCall } from '@/lib/meeting-automation'
 import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
 import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
 import { RouteWarmup } from '@/components/RouteWarmup'
@@ -362,9 +362,9 @@ export default function RootLayout({
     });
 
     // Only a recording that automation started for this same call is stopped.
-    const unlistenEnd = listen<{ app: string; process: string }>('meeting-ended', (event) => {
-      const call = automatedRecording();
-      if (!call || call.process !== event.payload.process || !loadLabsPreferences().meetingAutomation) return;
+    const unlistenEnd = listen<AutomatedCall>('meeting-ended', (event) => {
+      const call = automatedCallEnded(event.payload);
+      if (!call || !loadLabsPreferences().meetingAutomation) return;
       void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
         if (!state.is_recording) {
           endAutomatedRecording();

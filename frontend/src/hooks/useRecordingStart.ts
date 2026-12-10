@@ -8,8 +8,14 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { recordingService } from '@/services/recordingService';
 import { readPendingGroup } from '@/lib/groups';
 import { automaticTitle, beginLiveSession } from '@/lib/live-session';
-import { AUTO_START_KEY, START_RECORDING_EVENT } from '@/lib/recording-launch';
-import { beginAutomatedRecording, endAutomatedRecording, takeAutomatedStart } from '@/lib/meeting-automation';
+import { AUTO_START_KEY, START_RECORDING_EVENT, STOP_RECORDING_EVENT } from '@/lib/recording-launch';
+import {
+  beginAutomatedRecording,
+  endAutomatedRecording,
+  meetingCallLive,
+  takeAutomatedStart,
+} from '@/lib/meeting-automation';
+import { loadLabsPreferences } from '@/lib/labs';
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
 import { toast } from 'sonner';
@@ -153,6 +159,10 @@ export function useRecordingStart(
     // from the record button is the user's own and is never stopped for them.
     const automated = takeAutomatedStart();
     const call = source === 'home_page' ? null : automated;
+    if (call && !(await meetingCallLive(call))) {
+      console.log(`[Recording] Not starting: the ${call.app} call it was for has ended`);
+      return false;
+    }
     // Readying the model can take several seconds (it loads a large model
     // into memory), so say so from the first step.
     setStatus(RecordingStatus.STARTING, 'Preparing transcription model…');
@@ -183,12 +193,21 @@ export function useRecordingStart(
       markRecordingStarted(startedAt);
       Analytics.trackButtonClick('start_recording', source);
       if (call) {
+        // Tied to the call first, then asked: a call ending after this point
+        // finds the recording through meeting-ended; one that ended during
+        // setup is no longer live.
         beginAutomatedRecording(call);
-        toast(`Recording your ${call.app} call`, {
-          description: 'Meeting automation started it, and stops and saves it when the call ends.',
-          duration: 10000,
-          action: { label: "Don't stop it", onClick: () => endAutomatedRecording() },
-        });
+        if (await meetingCallLive(call)) {
+          toast(`Recording your ${call.app} call`, {
+            description: 'Meeting automation started it, and stops and saves it when the call ends.',
+            duration: 10000,
+            action: { label: "Don't stop it", onClick: () => endAutomatedRecording() },
+          });
+        } else if (loadLabsPreferences().meetingAutomation) {
+          // Stop it now, as its meeting-ended would have (this page is the recorder).
+          toast(`${call.app} call ended`, { description: 'Meeting automation is stopping and saving the recording.' });
+          window.dispatchEvent(new CustomEvent(STOP_RECORDING_EVENT));
+        }
       }
       await showRecordingNotification();
       return true;
