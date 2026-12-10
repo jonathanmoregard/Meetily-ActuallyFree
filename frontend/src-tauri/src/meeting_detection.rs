@@ -2038,6 +2038,12 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
                 match event {
                     TrackerEvent::Detected(detection) => {
                         log::info!("🔔 Meeting app detected: {} ({})", detection.app, detection.process);
+                        crate::lifecycle_hooks::fire(
+                            &app,
+                            crate::lifecycle_hooks::HookEvent::MeetingDetected,
+                            None,
+                            Some(crate::lifecycle_hooks::DetectionInfo { app: detection.app.clone(), process: detection.process.clone() }),
+                        );
                         let active_media = detection.active_media();
                         let _ = app.emit(
                             "meeting-detected",
@@ -2051,7 +2057,13 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
                     }
                     TrackerEvent::Ended { app: app_name, process } => {
                         log::info!("Meeting app ended: {} ({})", app_name, process);
-                        let _ = app.emit("meeting-ended", MeetingEndedPayload { app: app_name, process });
+                        let _ = app.emit("meeting-ended", MeetingEndedPayload { app: app_name.clone(), process: process.clone() });
+                        crate::lifecycle_hooks::fire(
+                            &app,
+                            crate::lifecycle_hooks::HookEvent::MeetingEnded,
+                            None,
+                            Some(crate::lifecycle_hooks::DetectionInfo { app: app_name, process }),
+                        );
                     }
                 }
             }
