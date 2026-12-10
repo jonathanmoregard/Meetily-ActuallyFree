@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -338,23 +338,44 @@ pub async fn run_event(config: &Path, payload: &HookPayload, on_failure: &(dyn F
     }
 }
 
+/// What the queue holds: an event's hooks to run, or a caller waiting for
+/// everything queued before it to have run.
+enum Job {
+    Event(HookPayload),
+    Finished(oneshot::Sender<()>),
+}
+
 struct Dispatcher {
-    sender: mpsc::UnboundedSender<HookPayload>,
+    sender: mpsc::UnboundedSender<Job>,
 }
 
 impl Dispatcher {
     fn spawn(config: PathBuf, on_failure: Box<dyn Fn(String) + Send + Sync>) -> Self {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<HookPayload>();
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Job>();
         tauri::async_runtime::spawn(async move {
-            while let Some(payload) = receiver.recv().await {
-                run_event(&config, &payload, on_failure.as_ref()).await;
+            while let Some(job) = receiver.recv().await {
+                match job {
+                    Job::Event(payload) => run_event(&config, &payload, on_failure.as_ref()).await,
+                    Job::Finished(done) => {
+                        let _ = done.send(());
+                    }
+                }
             }
         });
         Self { sender }
     }
 
     fn send(&self, payload: HookPayload) {
-        let _ = self.sender.send(payload);
+        let _ = self.sender.send(Job::Event(payload));
+    }
+
+    /// Returns once every hook queued so far has run (each is bounded by its
+    /// timeout).
+    async fn finish(&self) {
+        let (done, finished) = oneshot::channel();
+        if self.sender.send(Job::Finished(done)).is_ok() {
+            let _ = finished.await;
+        }
     }
 }
 
@@ -371,6 +392,15 @@ pub fn fire<R: Runtime>(
     DISPATCHER
         .get_or_init(|| Dispatcher::spawn(hooks_file_path(), Box::new(notify_failure(app.clone()))))
         .send(payload);
+}
+
+/// For app exit: wait until the hooks already queued have run, so quitting
+/// never drops one (a `recording_stopped` hook that stops an external
+/// recorder, for one).
+pub async fn finish_queued() {
+    if let Some(dispatcher) = DISPATCHER.get() {
+        dispatcher.finish().await;
+    }
 }
 
 /// A failed hook raises the app's system-error notification, which honours the
@@ -668,5 +698,32 @@ mod tests {
         }
         // A stop hook never overtakes the start hook of the same recording.
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "started\nstopped\n");
+    }
+
+    /// Quitting waits for the queue: a recording_stopped hook queued behind a
+    /// slow hook still runs before the app exits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finish_returns_once_every_queued_hook_has_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("order");
+        let log_arg = log.to_str().unwrap();
+        let config = write_config(
+            dir.path(),
+            &serde_json::json!({"hooks": {
+                "recording_started": [{"command": ["sh", "-c", "sleep 1; echo started >> \"$1\"", "sh", log_arg]}],
+                "recording_stopped": [{"command": ["sh", "-c", "echo stopped >> \"$1\"", "sh", log_arg]}],
+            }})
+            .to_string(),
+        );
+        let dispatcher = Dispatcher::spawn(config, Box::new(|_| {}));
+        dispatcher.send(recording_payload(dir.path(), "t"));
+        dispatcher.send(HookPayload::new(
+            HookEvent::RecordingStopped,
+            Some(MeetingInfo { title: None, folder: Some(dir.path().to_path_buf()) }),
+            None,
+        ));
+        dispatcher.finish().await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "started\nstopped\n");
     }
 }
