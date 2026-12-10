@@ -436,6 +436,21 @@ WeSpeaker embeddings in Pyannote live sessions and as a separate identity
 matcher for Nemotron live and both post-call paths. Nemotron remains the selected
 diarizer; its channel numbers never establish persistent identity.
 
+User lifecycle hooks ([HOOKS.md](HOOKS.md), `lifecycle_hooks.rs`) run commands
+listed in the data root's `hooks.json`. `meeting_detection.rs` fires
+`meeting_detected`/`meeting_ended` where it emits `meeting-detected`/`meeting-ended`;
+both start paths in `audio/recording_commands.rs` fire `recording_started` after
+`recording-started`, and `stop_recording_impl` fires `recording_stopped` once it
+holds the stop guard, before finalising. `fire` only enqueues: one worker owns
+the queue and runs hooks serially (event order, then config order), so a hook
+cannot block or veto recording and a stop hook never overtakes its start hook.
+The file is re-read per event and never written. `cargo test --lib lifecycle_hooks`
+covers config parsing on every platform and, on Unix, real child processes:
+stdin payload, environment, working directory, literal arguments and titles,
+ordering, timeout kill, background children holding output, and failure
+reporting. Windows/macOS spawning and the call sites themselves are covered only
+by compilation; there is no settings UI.
+
 From `frontend/`, run all frontend test files in separate Bun processes. The
 portable runner discovers `tests/**/*.test.{js,mjs,ts,tsx}` and fails if any file
 fails. CI uses the same command, including optional-download, diarization, Labs,
@@ -473,6 +488,7 @@ or with standalone TypeScript checking. When using pnpm in this environment,
 | [V0218_DOWNLOAD_FIX.md](V0218_DOWNLOAD_FIX.md) | Async stack-overflow diagnosis; keep large checksum buffers off the future's inline stack. |
 | [NEMOTRON_NATIVE_ACTIVATION.md](NEMOTRON_NATIVE_ACTIVATION.md) | Native download/activation lifetime regression and verification. |
 | [UPSTREAM_0_4_1_PORTS.md](UPSTREAM_0_4_1_PORTS.md) | Selective upstream integration decisions. |
+| [HOOKS.md](HOOKS.md) | User lifecycle hooks: file location, events, payload, ordering, timeouts, security. |
 
 The public release documented in README is distinct from a local candidate.
 Development labels 0.2.18–0.2.20 in historical notes were consolidated into the
