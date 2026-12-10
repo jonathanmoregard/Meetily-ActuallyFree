@@ -182,11 +182,15 @@ struct Detection {
     /// Raw process name that matched, e.g. "zoom.exe".
     process: String,
     evidence: Evidence,
+    /// A browser call: the browser process whose window title classified it.
+    /// A later mic stream is this call only in that process or below it.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    browser_pid: Option<u32>,
 }
 
 impl Detection {
     fn new(app: impl Into<String>, process: impl Into<String>, evidence: Evidence) -> Self {
-        Self { app: app.into(), process: process.into(), evidence }
+        Self { app: app.into(), process: process.into(), evidence, browser_pid: None }
     }
 
     /// Backed by the mic/camera rather than only a running process.
@@ -571,8 +575,8 @@ fn parse_pw_dump_mic_holders(json: &str) -> Option<Vec<MicHolder>> {
 /// Meeting detection from a `pw-dump` snapshot: every call holding the mic,
 /// empty when none does, `None` when the snapshot does not parse.
 ///
-/// A browser stream in the process of a call in `alerted` (the calls already
-/// prompted for) is that call for as long as the browser holds the mic.
+/// A browser stream in the browser process of a call in `alerted` (the calls
+/// already prompted for), or below it, is that call for as long as it lasts.
 /// Window titles only classify new browser streams: `window_titles` lists
 /// `(pid, title)` of visible windows, is only called when there is one, and
 /// when it cannot (`None`) those streams are skipped this scan. `parent_of`
@@ -613,19 +617,32 @@ fn linux_mic_meetings(
     let process_name = |h: &MicHolder| if h.binary.is_empty() { h.app_name.clone() } else { h.binary.clone() };
 
     let mut found = Vec::new();
-    let mut new_browsers: Vec<&MicHolder> = Vec::new();
+    let mut new_browsers: Vec<(&MicHolder, Vec<u32>)> = Vec::new();
     for holder in &candidates {
         let matches = |kw: &str| process_matches_keyword(&holder.binary, kw) || process_matches_keyword(&holder.app_name, kw);
         if let Some(kw) = keywords.iter().find(|kw| matches(kw)) {
             push_detection(&mut found, Detection::new(friendly_name(kw), process_name(holder), holder.evidence()));
         } else if BROWSER_KEYWORDS.iter().any(|kw| matches(kw)) {
+            // Without a PID the stream cannot be tied to a browser; stay silent.
+            let Some(pid) = holder.pid else { continue };
+            let mut lineage = vec![pid];
+            while lineage.len() < 16 {
+                match parent_of(*lineage.last().unwrap()) {
+                    Some(parent) if parent > 1 && !lineage.contains(&parent) => lineage.push(parent),
+                    _ => break,
+                }
+            }
             let process = process_name(holder);
-            let mut calls = alerted.iter().filter(|call| call.process == process).peekable();
+            let mut calls = alerted
+                .iter()
+                .filter(|call| call.process == process && call.browser_pid.is_some_and(|pid| lineage.contains(&pid)))
+                .peekable();
             if calls.peek().is_none() {
-                new_browsers.push(holder);
+                new_browsers.push((*holder, lineage));
+                continue;
             }
             for call in calls {
-                push_detection(&mut found, Detection::new(call.app.clone(), process.clone(), holder.evidence()));
+                push_detection(&mut found, Detection { evidence: holder.evidence(), ..call.clone() });
             }
         }
     }
@@ -633,22 +650,14 @@ fn linux_mic_meetings(
         return Some(found);
     }
     let Some(windows) = window_titles() else { return Some(found) };
-    for holder in new_browsers {
-        // Without a PID the stream cannot be tied to a window; stay silent.
-        let Some(pid) = holder.pid else { continue };
-        let mut lineage = vec![pid];
-        while lineage.len() < 16 {
-            match parent_of(*lineage.last().unwrap()) {
-                Some(parent) if parent > 1 && !lineage.contains(&parent) => lineage.push(parent),
-                _ => break,
-            }
-        }
-        if let Some(service) = windows
+    for (holder, lineage) in new_browsers {
+        if let Some((service, window_pid)) = windows
             .iter()
             .filter(|(window_pid, _)| lineage.contains(window_pid))
-            .find_map(|(_, title)| browser_meeting_service(title))
+            .find_map(|(window_pid, title)| Some((browser_meeting_service(title)?, *window_pid)))
         {
-            push_detection(&mut found, Detection::new(service, process_name(holder), holder.evidence()));
+            let detection = Detection::new(service, process_name(holder), holder.evidence());
+            push_detection(&mut found, Detection { browser_pid: Some(window_pid), ..detection });
         }
     }
     Some(found)
@@ -1185,8 +1194,9 @@ mod linux_mic_tests {
         assert_eq!(detect(&firefox_dump(4242), windows), None);
     }
 
+    /// A Meet call classified in the browser process 4242.
     fn meet(process: &str, evidence: Evidence) -> Detection {
-        Detection::new("Google Meet", process, evidence)
+        Detection { browser_pid: Some(4242), ..Detection::new("Google Meet", process, evidence) }
     }
 
     #[test]
@@ -1217,6 +1227,28 @@ mod linux_mic_tests {
     }
 
     #[test]
+    fn a_stream_in_a_child_of_the_calls_browser_keeps_the_call() {
+        // Chrome captures in a child process of the window owner.
+        let parent_of = |pid: u32| (pid == 4243).then_some(4242);
+        let alerted = [meet("firefox", Evidence::MicActive)];
+        let mut titles = || Some(vec![]);
+        let settings = MeetingDetectionSettings::default();
+        let found = linux_mic_meetings(&firefox_dump(4243), &settings, SELF_PID, &parent_of, &alerted, &mut titles);
+        assert_eq!(found, Some(alerted.to_vec()));
+    }
+
+    #[test]
+    fn another_instance_of_the_browser_does_not_keep_an_alerted_call() {
+        // The call was classified in Firefox 4242; a second Firefox (another
+        // profile, 5555) now records a voice memo.
+        let windows = vec![(4242, "Meet - abc-defg-hij — Mozilla Firefox".to_string())];
+        let alerted = detect_tracked(&firefox_dump(4242), &[], Some(windows));
+        assert_eq!(alerted.len(), 1);
+        let windows = vec![(5555, "Voice memo recorder — Mozilla Firefox".to_string())];
+        assert_eq!(detect_tracked(&firefox_dump(5555), &alerted, Some(windows)), vec![]);
+    }
+
+    #[test]
     fn an_alerted_browser_call_ends_when_the_browser_releases_the_mic() {
         let alerted = [meet("firefox", Evidence::MicActive)];
         assert_eq!(detect_tracked(&dump(vec![]), &alerted, None), vec![]);
@@ -1224,7 +1256,7 @@ mod linux_mic_tests {
 
     #[test]
     fn two_alerted_calls_in_one_browser_are_both_kept() {
-        let zoom_web = Detection::new("Zoom", "firefox", Evidence::MicActive);
+        let zoom_web = Detection { app: "Zoom".to_string(), ..meet("firefox", Evidence::MicActive) };
         let alerted = [meet("firefox", Evidence::MicActive), zoom_web.clone()];
         assert_eq!(detect_tracked(&firefox_dump(4242), &alerted, None), alerted.to_vec());
     }
@@ -1436,7 +1468,7 @@ mod linux_mic_tests {
         let windows = vec![(5000, "Meet – fsn-hkkv-hay - Google Chrome".to_string())];
         assert_eq!(
             detect_all(&json, windows, &no_parent, &MeetingDetectionSettings::default()),
-            vec![Detection::new("Google Meet", "chrome", Evidence::MicIdle)]
+            vec![Detection { browser_pid: Some(5000), ..Detection::new("Google Meet", "chrome", Evidence::MicIdle) }]
         );
     }
 
@@ -1875,6 +1907,25 @@ mod tracker_tests {
     }
 
     #[test]
+    fn a_monitor_restart_keeps_the_calls_but_not_their_timers() {
+        // The only test that touches the monitor's shared tracker.
+        let t0 = Instant::now();
+        let mut t = DetectionTracker::new(secs(10), secs(10));
+        assert_eq!(t.observe(&[slack(MicActive)], t0), vec![]);
+        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(10)), detected(slack(MicActive)));
+        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(11)), vec![]);
+        *super::TRACKER.lock().unwrap() = Some(t);
+        // Monitor stopped at 11 s, started again at 60 s.
+        super::resume_tracking();
+        let mut t = super::TRACKER.lock().unwrap().take().unwrap();
+        // Seen at 11 s and 62 s, missed at 11 s and 62 s, nothing known
+        // between: no start dwell done, no end grace used up.
+        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(62)), vec![]);
+        assert!(t.is_alerted("Slack", "slack"));
+        assert_eq!(t.observe(&[], t0 + secs(73)), vec![ended("Slack", "slack")]);
+    }
+
+    #[test]
     fn a_call_is_live_from_its_prompt_until_it_ends() {
         let t0 = Instant::now();
         let mut t = DetectionTracker::new(secs(10), secs(10));
@@ -1919,6 +1970,14 @@ const START_DWELL: std::time::Duration =
 /// once per detection interval, so the stop lands within one interval after.
 const END_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A monitor (re)start keeps tracking the calls already prompted for. Nothing
+/// was observed while no monitor ran, so that is one unknown scan.
+fn resume_tracking() {
+    if let Some(tracker) = TRACKER.lock().unwrap().as_mut() {
+        tracker.unknown_scan();
+    }
+}
+
 /// Start (or restart) the background monitor with the given settings.
 fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
     // A generation token prevents an old sleeping loop from reviving after a restart.
@@ -1933,6 +1992,7 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
 
+    resume_tracking();
     let app = app.clone();
 
     tauri::async_runtime::spawn(async move {
