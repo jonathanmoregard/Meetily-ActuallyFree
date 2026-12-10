@@ -19,7 +19,7 @@ and a model's anonymous speaker channels are also different concepts.
 ## 2. Recording data flow
 
 Linux native capture, device identity/default-route intent, recovery, preview
-meters, playback IPC and candidate packaging are mapped in
+meters, playback IPC, meeting detection and candidate packaging are mapped in
 [LINUX_SUPPORT.md](LINUX_SUPPORT.md). Read it before changing the Linux path;
 source/runtime prerequisites are in [building_in_linux.md](building_in_linux.md).
 `audio/linux_stream.rs` adapts the Pulse protocol backend to the fork's bounded

@@ -4,7 +4,15 @@
 //! and, when it sees a known meeting/conferencing app start (Zoom, Teams,
 //! Slack huddles, Webex, …), emits a `meeting-detected` event so the
 //! UI can offer a one-click "Start recording". Fully local — no network, no
-//! telemetry; just process-name matching via `sysinfo`.
+//! telemetry.
+//!
+//! Signals per platform:
+//! - Windows: CapabilityAccessManager mic/camera holders, browser window titles.
+//! - Linux: PipeWire capture streams from `pw-dump` (who holds the mic), with
+//!   X11 window titles (`xprop`, else `wmctrl`) to classify browser streams.
+//!   Falls back to process names when `pw-dump` is not installed. See
+//!   `docs/LINUX_SUPPORT.md`.
+//! - Otherwise: process-name matching via `sysinfo`.
 //!
 //! Everything is user-configurable and persisted install-locally in
 //! `meeting_detection.json`: the poll interval, the list of app keywords to
@@ -138,7 +146,7 @@ struct MeetingDetectedPayload {
     /// Whether the user asked for a native notification too.
     notify: bool,
     /// The app is actively using the mic/camera (Windows CapabilityAccessManager
-    /// lease), not merely running.
+    /// lease, Linux PipeWire capture stream), not merely running.
     active_media: bool,
 }
 
@@ -159,9 +167,10 @@ fn is_self_process(name: &str) -> bool {
 enum Evidence {
     /// Its process is running; this platform gave no mic/camera signal.
     Process,
-    /// It holds a mic stream that is not capturing (muted). Keeps a call
-    /// already detected alive, never starts one.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// It holds a mic stream that is not capturing (PipeWire `idle` or
+    /// `suspended`): Chrome's Meet stream goes idle while the user is muted.
+    /// Keeps a call already detected alive, never starts one.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     MicIdle,
     /// It is capturing from the mic or camera.
     MicActive,
@@ -193,6 +202,15 @@ impl Detection {
     }
 }
 
+/// Add `detection` to `found`, once per call, keeping the strongest evidence.
+#[cfg(any(target_os = "linux", test))]
+fn push_detection(found: &mut Vec<Detection>, detection: Detection) {
+    match found.iter_mut().find(|d| d.same_call(&detection)) {
+        Some(existing) => existing.evidence = existing.evidence.max(detection.evidence),
+        None => found.push(detection),
+    }
+}
+
 /// A `scan_for_meeting_app` result as a detection: an active media lease is
 /// mic evidence, otherwise only the process was seen.
 fn process_scan_detection((app, process, active_media): (String, String, bool)) -> Detection {
@@ -201,9 +219,35 @@ fn process_scan_detection((app, process, active_media): (String, String, bool)) 
 }
 
 /// Every (non-ignored) meeting app present, one entry per call. `None` when
-/// the scan got no snapshot.
-fn scan_for_meeting_apps(settings: &MeetingDetectionSettings) -> Option<Vec<Detection>> {
-    Some(scan_for_meeting_app(settings).map(process_scan_detection).into_iter().collect())
+/// the scan got no snapshot (Linux: `pw-dump` failed or timed out). `alerted`
+/// are the calls already prompted for (Linux: a browser holding the mic for
+/// one of them is still that call).
+fn scan_for_meeting_apps(settings: &MeetingDetectionSettings, alerted: &[Detection]) -> Option<Vec<Detection>> {
+    let sys = process_snapshot();
+
+    // Linux: the PipeWire mic-holder signal is authoritative when available;
+    // process names alone fire on idle Zoom in the tray.
+    #[cfg(target_os = "linux")]
+    match linux_scan(settings, &sys, alerted, &run_with_timeout) {
+        Ok(result) => return result,
+        Err(error) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::warn!("Meeting detection: pw-dump unavailable ({error}); using process names only")
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = alerted;
+
+    Some(scan_for_meeting_app(settings, &sys).map(process_scan_detection).into_iter().collect())
+}
+
+/// The running processes, names and parents only.
+fn process_snapshot() -> sysinfo::System {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::new());
+    sys
 }
 
 /// Scan the process list once and, if a (non-ignored) meeting app is present,
@@ -213,12 +257,7 @@ fn scan_for_meeting_apps(settings: &MeetingDetectionSettings) -> Option<Vec<Dete
 /// alert if a *known* meeting app is among them. We never invent a name from a
 /// random exe (that produced the nonsense "Meetily meeting detected" toast when
 /// this app itself held the mic).
-fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String, String, bool)> {
-    use sysinfo::System;
-
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::new());
-
+fn scan_for_meeting_app(settings: &MeetingDetectionSettings, sys: &sysinfo::System) -> Option<(String, String, bool)> {
     #[cfg(windows)]
     let (media_in_use, browser_meeting_pids) = (windows_media_in_use_exes(), windows_browser_meeting_pids());
     #[cfg(not(windows))]
@@ -356,11 +395,458 @@ fn windows_browser_meeting_pids() -> std::collections::HashSet<u32> {
     matches
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn browser_title_is_meeting(title: &str) -> bool {
+    browser_meeting_service(title).is_some()
+}
+
+/// Which web meeting service a browser window title belongs to, if any. The
+/// browser shows only the active tab's title, so a meeting in a background
+/// tab is not seen.
+#[cfg(any(windows, target_os = "linux", test))]
+fn browser_meeting_service(title: &str) -> Option<&'static str> {
     let title = title.to_lowercase();
-    ["google meet", "meet.google.com", "zoom meeting", "zoom.us/j/", "meeting | microsoft teams", "teams.microsoft.com", "slack huddle"]
-        .iter().any(|needle| title.contains(needle))
+    let has = |needles: &[&str]| needles.iter().any(|needle| title.contains(needle));
+    if has(&["google meet", "meet.google.com"]) || is_in_call_google_meet_title(&title) {
+        Some("Google Meet")
+    } else if has(&["zoom meeting", "zoom.us/j/"]) {
+        Some("Zoom")
+    } else if has(&["meeting | microsoft teams", "teams.microsoft.com"]) {
+        Some("Microsoft Teams")
+    } else if has(&["slack huddle"]) {
+        Some("Slack")
+    } else {
+        None
+    }
+}
+
+/// In a call, Meet titles its tab `Meet - abc-defg-hij` (the meeting code).
+/// The separator varies: Chrome on Linux shows an en dash (`Meet – …`).
+#[cfg(any(windows, target_os = "linux", test))]
+fn is_in_call_google_meet_title(lowercase_title: &str) -> bool {
+    let Some(rest) = ["meet - ", "meet – ", "meet — "]
+        .iter()
+        .find_map(|prefix| lowercase_title.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    let code: Vec<&str> = rest.split_whitespace().next().unwrap_or("").split('-').collect();
+    code.len() == 3
+        && code
+            .iter()
+            .zip([3, 4, 3])
+            .all(|(part, len)| part.len() == len && part.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+// ============================================================================
+// Linux: who holds the microphone (PipeWire)
+// ============================================================================
+//
+// Linux has no CapabilityAccessManager, so the equivalent signal is the set of
+// PipeWire capture streams (`media.class == "Stream/Input/Audio"`) reported by
+// `pw-dump`. A known meeting app holding the mic is a meeting; a browser
+// holding it is a meeting only when one of its windows is titled like a
+// meeting. The parsing below is pure so it can be tested on fixtures on every
+// platform.
+
+/// An application holding a microphone capture stream.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MicHolder {
+    /// Lower-cased `application.process.binary` (may be a wrapper name such
+    /// as `electron` or a Nix `.x-wrapped` name).
+    binary: String,
+    /// Lower-cased `application.name`.
+    app_name: String,
+    /// `application.process.id` of the stream, else of its client.
+    pid: Option<u32>,
+    /// The stream node is `running` (capturing). Other states (`idle`,
+    /// `suspended`, …) mean the stream is held but not capturing.
+    capturing: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl MicHolder {
+    fn evidence(&self) -> Evidence {
+        if self.capturing { Evidence::MicActive } else { Evidence::MicIdle }
+    }
+}
+
+/// Browser keywords, token-matched like meeting apps.
+#[cfg(any(target_os = "linux", test))]
+const BROWSER_KEYWORDS: &[&str] = &[
+    "firefox", "librewolf", "floorp", "chromium", "chrome", "brave", "msedge", "edge", "vivaldi",
+    "opera",
+];
+
+#[cfg(any(target_os = "linux", test))]
+fn json_prop_str(props: &serde_json::Value, key: &str) -> Option<String> {
+    match props.get(key)? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn json_prop_u32(props: &serde_json::Value, key: &str) -> Option<u32> {
+    json_prop_str(props, key)?.trim().parse().ok().filter(|pid| *pid != 0)
+}
+
+/// Capture streams that are not a microphone: sink-monitor recordings (screen
+/// share audio, Meetily's own system-audio capture, OBS) and volume-meter
+/// streams (pavucontrol, desktop applets).
+#[cfg(any(target_os = "linux", test))]
+fn is_monitor_or_meter_stream(props: &serde_json::Value) -> bool {
+    let flag = |key: &str| json_prop_str(props, key).as_deref() == Some("true");
+    if flag("stream.monitor") || flag("stream.capture.sink") {
+        return true;
+    }
+    // Whole tokens only: "peak" must not match "speaker".
+    ["node.name", "media.name", "target.object", "node.target"].iter().any(|key| {
+        json_prop_str(props, key).is_some_and(|v| {
+            v.to_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|token| token == "monitor" || token == "peak")
+        })
+    })
+}
+
+/// Parse `pw-dump` output into the applications holding mic capture streams.
+/// `None` means the output is not a `pw-dump` object array.
+#[cfg(any(target_os = "linux", test))]
+fn parse_pw_dump_mic_holders(json: &str) -> Option<Vec<MicHolder>> {
+    let objects: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    let props_of = |object: &serde_json::Value| object.get("info").and_then(|i| i.get("props")).cloned();
+    let clients: std::collections::HashMap<u64, serde_json::Value> = objects
+        .iter()
+        .filter(|o| o.get("type").and_then(|t| t.as_str()) == Some("PipeWire:Interface:Client"))
+        .filter_map(|o| Some((o.get("id")?.as_u64()?, props_of(o)?)))
+        .collect();
+
+    let mut holders = Vec::new();
+    for object in &objects {
+        if object.get("type").and_then(|t| t.as_str()) != Some("PipeWire:Interface:Node") {
+            continue;
+        }
+        let Some(props) = props_of(object) else { continue };
+        if json_prop_str(&props, "media.class").as_deref() != Some("Stream/Input/Audio")
+            || is_monitor_or_meter_stream(&props)
+        {
+            continue;
+        }
+        let state = object.get("info").and_then(|i| i.get("state")).and_then(|s| s.as_str());
+        if state == Some("error") {
+            continue;
+        }
+        let client = json_prop_str(&props, "client.id")
+            .and_then(|id| id.parse::<u64>().ok())
+            .and_then(|id| clients.get(&id));
+        let lookup = |key: &str| {
+            json_prop_str(&props, key)
+                .or_else(|| client.and_then(|c| json_prop_str(c, key)))
+                .unwrap_or_default()
+                .to_lowercase()
+        };
+        // Not pipewire.sec.pid: for pulse clients that is the pipewire-pulse
+        // server. Flatpak apps report a namespaced PID and will not match a window.
+        let pid = json_prop_u32(&props, "application.process.id")
+            .or_else(|| client.and_then(|c| json_prop_u32(c, "application.process.id")));
+        holders.push(MicHolder {
+            binary: lookup("application.process.binary"),
+            app_name: lookup("application.name"),
+            pid,
+            capturing: state == Some("running"),
+        });
+    }
+    Some(holders)
+}
+
+/// Meeting detection from a `pw-dump` snapshot: every call holding the mic,
+/// empty when none does, `None` when the snapshot does not parse.
+///
+/// A browser stream in the process of a call in `alerted` (the calls already
+/// prompted for) is that call for as long as the browser holds the mic.
+/// Window titles only classify new browser streams: `window_titles` lists
+/// `(pid, title)` of visible windows, is only called when there is one, and
+/// when it cannot (`None`) those streams are skipped this scan. `parent_of`
+/// walks the process tree (Chrome captures in a child process of the window
+/// owner).
+#[cfg(any(target_os = "linux", test))]
+fn linux_mic_meetings(
+    pw_dump_json: &str,
+    settings: &MeetingDetectionSettings,
+    self_pid: u32,
+    parent_of: &dyn Fn(u32) -> Option<u32>,
+    alerted: &[Detection],
+    window_titles: &mut dyn FnMut() -> Option<Vec<(u32, String)>>,
+) -> Option<Vec<Detection>> {
+    let holders = parse_pw_dump_mic_holders(pw_dump_json)?;
+    let ignored: Vec<String> = settings
+        .ignored_apps
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let keywords: Vec<String> = settings
+        .meeting_apps
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let candidates: Vec<&MicHolder> = holders
+        .iter()
+        .filter(|h| h.pid != Some(self_pid))
+        .filter(|h| {
+            let names = [&h.binary, &h.app_name];
+            !names.iter().any(|n| is_self_process(n))
+                && !names.iter().any(|n| ignored.iter().any(|ig| n.contains(ig.as_str())))
+                && names.iter().any(|n| !n.is_empty())
+        })
+        .collect();
+    let process_name = |h: &MicHolder| if h.binary.is_empty() { h.app_name.clone() } else { h.binary.clone() };
+
+    let mut found = Vec::new();
+    let mut new_browsers: Vec<&MicHolder> = Vec::new();
+    for holder in &candidates {
+        let matches = |kw: &str| process_matches_keyword(&holder.binary, kw) || process_matches_keyword(&holder.app_name, kw);
+        if let Some(kw) = keywords.iter().find(|kw| matches(kw)) {
+            push_detection(&mut found, Detection::new(friendly_name(kw), process_name(holder), holder.evidence()));
+        } else if BROWSER_KEYWORDS.iter().any(|kw| matches(kw)) {
+            let process = process_name(holder);
+            let mut calls = alerted.iter().filter(|call| call.process == process).peekable();
+            if calls.peek().is_none() {
+                new_browsers.push(holder);
+            }
+            for call in calls {
+                push_detection(&mut found, Detection::new(call.app.clone(), process.clone(), holder.evidence()));
+            }
+        }
+    }
+    if new_browsers.is_empty() {
+        return Some(found);
+    }
+    let Some(windows) = window_titles() else { return Some(found) };
+    for holder in new_browsers {
+        // Without a PID the stream cannot be tied to a window; stay silent.
+        let Some(pid) = holder.pid else { continue };
+        let mut lineage = vec![pid];
+        while lineage.len() < 16 {
+            match parent_of(*lineage.last().unwrap()) {
+                Some(parent) if parent > 1 && !lineage.contains(&parent) => lineage.push(parent),
+                _ => break,
+            }
+        }
+        if let Some(service) = windows
+            .iter()
+            .filter(|(window_pid, _)| lineage.contains(window_pid))
+            .find_map(|(_, title)| browser_meeting_service(title))
+        {
+            push_detection(&mut found, Detection::new(service, process_name(holder), holder.evidence()));
+        }
+    }
+    Some(found)
+}
+
+/// Window ids from `xprop -root _NET_CLIENT_LIST`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_xprop_client_list(out: &str) -> Vec<String> {
+    out.split_once('#')
+        .map(|(_, ids)| {
+            ids.split(',')
+                .map(|id| id.trim().to_string())
+                .filter(|id| id.starts_with("0x"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `(pid, title)` from `xprop -id <w> _NET_WM_PID _NET_WM_NAME`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_xprop_window(out: &str) -> Option<(u32, String)> {
+    let mut pid = None;
+    let mut title = None;
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("_NET_WM_PID(CARDINAL) = ") {
+            pid = rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix("_NET_WM_NAME(UTF8_STRING) = ") {
+            let quoted = rest.trim().strip_prefix('"').and_then(|r| r.strip_suffix('"'))?;
+            title = Some(quoted.replace("\\\"", "\"").replace("\\\\", "\\"));
+        }
+    }
+    Some((pid?, title?))
+}
+
+/// `(pid, title)` from `wmctrl -lp` (`<id> <desktop> <pid> <host> <title>`).
+#[cfg(any(target_os = "linux", test))]
+fn parse_wmctrl_windows(out: &str) -> Vec<(u32, String)> {
+    out.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let _id = fields.next()?;
+            let _desktop = fields.next()?;
+            let pid: u32 = fields.next()?.parse().ok().filter(|pid| *pid != 0)?;
+            let _host = fields.next()?;
+            let title = fields.collect::<Vec<_>>().join(" ");
+            (!title.is_empty()).then_some((pid, title))
+        })
+        .collect()
+}
+
+/// Run a helper binary found on `PATH` with a deadline; a wedged PipeWire or
+/// X server must not stall the monitor loop. The deadline covers both the
+/// output and the exit: a helper still running at the deadline is killed and
+/// reaped, even one that has already closed its stdout. `Ok(None)` when it
+/// failed or ran out of time; `Err` only when it cannot be spawned (not
+/// installed).
+#[cfg(target_os = "linux")]
+fn run_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let output = rx.recv_timeout(timeout).ok();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if output.is_some() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Past the deadline (or no output by then): kill and reap.
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    Ok(match (output, status) {
+        (Some(buf), Some(status)) if status.success() => Some(String::from_utf8_lossy(&buf).into_owned()),
+        _ => None,
+    })
+}
+
+/// Runs a helper binary with a deadline: `run_with_timeout`, or a test's stand-in.
+#[cfg(target_os = "linux")]
+type RunHelper<'a> = &'a dyn Fn(&str, &[&str], std::time::Duration) -> std::io::Result<Option<String>>;
+
+/// What the X11 window lookup found.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum WindowTitles {
+    /// Visible top-level windows as `(pid, title)`.
+    Listed(Vec<(u32, String)>),
+    /// Neither `xprop` nor `wmctrl` is installed.
+    NoHelper,
+    /// The helpers ran but no X server answered: a Wayland session without
+    /// XWayland, or no `DISPLAY`.
+    Unanswered,
+    /// The deadline passed: windows left unread prove nothing.
+    TimedOut,
+}
+
+/// Visible X11 top-level windows, via `xprop`, falling back to `wmctrl -lp`.
+/// The whole lookup, the fallback included, has one deadline `budget` from
+/// now: an X server that stops answering costs one budget, not one per window.
+#[cfg(target_os = "linux")]
+fn x11_window_titles(run: RunHelper, budget: std::time::Duration) -> WindowTitles {
+    let deadline = std::time::Instant::now() + budget;
+    let left = || Some(deadline.saturating_duration_since(std::time::Instant::now())).filter(|d| !d.is_zero());
+    let (mut spawned, mut answered) = (false, false);
+    let mut lookup = |args: &[&str]| {
+        let out = left().and_then(|timeout| match run(args[0], &args[1..], timeout) {
+            Ok(out) => {
+                spawned = true;
+                out
+            }
+            Err(_) => None,
+        });
+        answered |= out.is_some();
+        out
+    };
+    let mut windows = Vec::new();
+    if let Some(list) = lookup(&["xprop", "-root", "_NET_CLIENT_LIST"]) {
+        for id in parse_xprop_client_list(&list) {
+            let props = lookup(&["xprop", "-id", &id, "_NET_WM_PID", "_NET_WM_NAME"]);
+            windows.extend(props.and_then(|out| parse_xprop_window(&out)));
+        }
+    }
+    if windows.is_empty() {
+        if let Some(out) = lookup(&["wmctrl", "-lp"]) {
+            windows = parse_wmctrl_windows(&out);
+        }
+    }
+    if left().is_none() {
+        WindowTitles::TimedOut
+    } else if answered {
+        WindowTitles::Listed(windows)
+    } else if spawned {
+        WindowTitles::Unanswered
+    } else {
+        WindowTitles::NoHelper
+    }
+}
+
+/// Linux scan through `run` (`run_with_timeout` in the app). `Ok(None)` when
+/// `pw-dump` failed, timed out or printed no snapshot: no evidence either way,
+/// so it neither starts nor ends a call. `Err` when `pw-dump` cannot be
+/// started (no PipeWire): the caller falls back to process names.
+#[cfg(target_os = "linux")]
+fn linux_scan(
+    settings: &MeetingDetectionSettings,
+    sys: &sysinfo::System,
+    alerted: &[Detection],
+    run: RunHelper,
+) -> std::io::Result<Option<Vec<Detection>>> {
+    let json = match run("pw-dump", &[], std::time::Duration::from_secs(5))? {
+        Some(json) => json,
+        None => return Ok(None),
+    };
+    let parent_of = |pid: u32| {
+        sys.process(sysinfo::Pid::from_u32(pid))
+            .and_then(|p| p.parent())
+            .map(|p| p.as_u32())
+    };
+    // Without window titles a browser holding the mic is not classified (no
+    // browser calls); meeting apps are still detected from their streams.
+    let mut window_titles = || match x11_window_titles(run, std::time::Duration::from_secs(2)) {
+        WindowTitles::Listed(windows) => Some(windows),
+        WindowTitles::TimedOut => None,
+        WindowTitles::NoHelper => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::warn!("Meeting detection: neither xprop nor wmctrl is installed; browser meetings are not detected")
+            });
+            Some(Vec::new())
+        }
+        WindowTitles::Unanswered => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::warn!("Meeting detection: no X11 window titles (Wayland without XWayland?); browser meetings are not detected")
+            });
+            Some(Vec::new())
+        }
+    };
+    Ok(linux_mic_meetings(&json, settings, std::process::id(), &parent_of, alerted, &mut window_titles))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,6 +984,11 @@ impl DetectionTracker {
         }
     }
 
+    /// The calls prompted for and not yet ended.
+    fn alerted_calls(&self) -> Vec<Detection> {
+        self.alerted.iter().map(|call| call.detection.clone()).collect()
+    }
+
     /// The call `app` in `process` was prompted for and has not ended.
     fn is_alerted(&self, app: &str, process: &str) -> bool {
         self.alerted.iter().any(|call| call.detection.app == app && call.detection.process == process)
@@ -580,7 +1071,6 @@ mod tests {
         assert!(!process_matches_keyword("steamwebhelper.exe", "teams"));
     }
 
-    #[cfg(windows)]
     #[test]
     fn browser_title_requires_meeting_context() {
         assert!(super::browser_title_is_meeting("Google Meet - Project Sync"));
@@ -588,7 +1078,742 @@ mod tests {
         assert!(!super::browser_title_is_meeting("Meetily documentation - Chrome"));
         assert!(!super::browser_title_is_meeting("Microsoft Teams home - Edge"));
     }
+
+    #[test]
+    fn browser_title_recognizes_in_call_google_meet_code() {
+        // While in a call Meet titles the tab "Meet - <code>", not "Google Meet".
+        assert!(super::browser_title_is_meeting("Meet - abc-defg-hij — Mozilla Firefox"));
+        assert_eq!(
+            super::browser_meeting_service("Meet - abc-defg-hij - Google Chrome"),
+            Some("Google Meet")
+        );
+        // Chrome on Linux shows an en dash after "Meet".
+        assert_eq!(
+            super::browser_meeting_service("Meet – fsn-hkkv-hay - Google Chrome"),
+            Some("Google Meet")
+        );
+        assert!(super::browser_title_is_meeting("Meet — abc-defg-hij — Mozilla Firefox"));
+        assert!(!super::browser_title_is_meeting("Meet the team - abc-defg - Chromium"));
+        assert!(!super::browser_title_is_meeting("Weekly notes abc-defg-hij - Firefox"));
+    }
 }
+
+/// Linux PipeWire mic-holder detection. Pure functions only: fixtures stand in
+/// for `pw-dump`, the X11 window list and the process tree.
+#[cfg(test)]
+mod linux_mic_tests {
+    use super::{
+        linux_mic_meetings, parse_pw_dump_mic_holders, parse_wmctrl_windows,
+        parse_xprop_client_list, parse_xprop_window, Detection, Evidence, MeetingDetectionSettings,
+        MicHolder,
+    };
+
+    const SELF_PID: u32 = 999;
+
+    fn stream(props: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": 80,
+            "type": "PipeWire:Interface:Node",
+            "info": { "state": "running", "props": props }
+        })
+    }
+
+    fn dump(objects: Vec<serde_json::Value>) -> String {
+        serde_json::Value::Array(objects).to_string()
+    }
+
+    fn no_parent(_: u32) -> Option<u32> {
+        None
+    }
+
+    fn detect(json: &str, windows: Vec<(u32, String)>) -> Option<(String, String, bool)> {
+        detect_with(json, windows, &no_parent, &MeetingDetectionSettings::default())
+    }
+
+    /// The single call detected as `(app, process, active_media)`, if any.
+    fn detect_with(
+        json: &str,
+        windows: Vec<(u32, String)>,
+        parent_of: &dyn Fn(u32) -> Option<u32>,
+        settings: &MeetingDetectionSettings,
+    ) -> Option<(String, String, bool)> {
+        let found = detect_all(json, windows, parent_of, settings);
+        assert!(found.len() <= 1, "expected at most one call: {found:?}");
+        found.into_iter().next().map(|d| {
+            let active_media = d.active_media();
+            (d.app, d.process, active_media)
+        })
+    }
+
+    fn detect_all(
+        json: &str,
+        windows: Vec<(u32, String)>,
+        parent_of: &dyn Fn(u32) -> Option<u32>,
+        settings: &MeetingDetectionSettings,
+    ) -> Vec<Detection> {
+        let mut titles = move || Some(windows.clone());
+        linux_mic_meetings(json, settings, SELF_PID, parent_of, &[], &mut titles).unwrap_or_default()
+    }
+
+    /// Every call detected while `alerted` are the calls already prompted for;
+    /// `windows` is `None` when the window list could not be read.
+    fn detect_tracked(json: &str, alerted: &[Detection], windows: Option<Vec<(u32, String)>>) -> Vec<Detection> {
+        let mut titles = move || windows.clone();
+        linux_mic_meetings(json, &MeetingDetectionSettings::default(), SELF_PID, &no_parent, alerted, &mut titles)
+            .expect("the snapshot parses")
+    }
+
+    fn zoom_dump() -> String {
+        // Shape taken from `pw-dump` on PipeWire 1.x with pipewire-pulse: the
+        // hardware source is an Audio/Source and must not count as a holder.
+        dump(vec![
+            serde_json::json!({ "id": 0, "type": "PipeWire:Interface:Core", "info": { "props": {} } }),
+            serde_json::json!({
+                "id": 52, "type": "PipeWire:Interface:Node",
+                "info": { "state": "suspended", "props": {
+                    "media.class": "Audio/Source",
+                    "node.name": "alsa_input.pci-0000_00_1f.3.analog-stereo"
+                }}
+            }),
+            stream(serde_json::json!({
+                "media.class": "Stream/Input/Audio",
+                "node.name": "ZOOM VoiceEngine",
+                "media.name": "record",
+                "application.name": "ZOOM VoiceEngine",
+                "application.process.binary": "zoom",
+                "application.process.id": 31337
+            })),
+        ])
+    }
+
+    #[test]
+    fn meeting_app_holding_mic_is_detected() {
+        assert_eq!(
+            detect(&zoom_dump(), vec![]),
+            Some(("Zoom".to_string(), "zoom".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn electron_meeting_app_is_attributed_by_application_name() {
+        // Nix-wrapped Electron apps report a generic binary.
+        let json = dump(vec![stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "teams-for-linux",
+            "application.name": "teams-for-linux",
+            "application.process.binary": "electron",
+            "application.process.id": 4000
+        }))]);
+        assert_eq!(
+            detect(&json, vec![]),
+            Some(("Microsoft Teams".to_string(), "electron".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn no_mic_holder_means_no_meeting_even_with_meeting_app_running() {
+        // Zoom idling in the tray holds no input stream.
+        let json = dump(vec![serde_json::json!({
+            "id": 52, "type": "PipeWire:Interface:Node",
+            "info": { "props": { "media.class": "Audio/Source", "node.name": "alsa_input.usb-mic" } }
+        })]);
+        assert_eq!(detect(&json, vec![]), None);
+    }
+
+    fn firefox_dump(pid: u32) -> String {
+        dump(vec![stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "Firefox",
+            "media.name": "AudioCallbackDriver",
+            "application.name": "Firefox",
+            "application.process.binary": "firefox",
+            "application.process.id": pid
+        }))])
+    }
+
+    #[test]
+    fn browser_with_meeting_window_title_is_detected() {
+        let windows = vec![
+            (4242, "Inbox - Mozilla Thunderbird".to_string()),
+            (4242, "Meet - abc-defg-hij — Mozilla Firefox".to_string()),
+        ];
+        assert_eq!(
+            detect(&firefox_dump(4242), windows),
+            Some(("Google Meet".to_string(), "firefox".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn browser_without_meeting_window_title_is_not_detected() {
+        let windows = vec![(4242, "Voice memo recorder — Mozilla Firefox".to_string())];
+        assert_eq!(detect(&firefox_dump(4242), windows), None);
+    }
+
+    fn meet(process: &str, evidence: Evidence) -> Detection {
+        Detection::new("Google Meet", process, evidence)
+    }
+
+    #[test]
+    fn an_alerted_browser_call_is_kept_while_the_browser_holds_the_mic() {
+        // The tab title changed (another tab in front): the mic stream is
+        // still the call that was prompted for.
+        let windows = vec![(4242, "Inbox - Mozilla Firefox".to_string())];
+        let alerted = [meet("firefox", Evidence::MicActive)];
+        assert_eq!(
+            detect_tracked(&firefox_dump(4242), &alerted, Some(windows)),
+            vec![meet("firefox", Evidence::MicActive)]
+        );
+    }
+
+    #[test]
+    fn an_alerted_browser_call_does_not_need_the_window_list() {
+        let alerted = [meet("firefox", Evidence::MicActive)];
+        let mut titles = || -> Option<Vec<(u32, String)>> { panic!("no new browser stream to classify") };
+        let found = linux_mic_meetings(
+            &firefox_dump(4242),
+            &MeetingDetectionSettings::default(),
+            SELF_PID,
+            &no_parent,
+            &alerted,
+            &mut titles,
+        );
+        assert_eq!(found, Some(vec![meet("firefox", Evidence::MicActive)]));
+    }
+
+    #[test]
+    fn an_alerted_browser_call_ends_when_the_browser_releases_the_mic() {
+        let alerted = [meet("firefox", Evidence::MicActive)];
+        assert_eq!(detect_tracked(&dump(vec![]), &alerted, None), vec![]);
+    }
+
+    #[test]
+    fn two_alerted_calls_in_one_browser_are_both_kept() {
+        let zoom_web = Detection::new("Zoom", "firefox", Evidence::MicActive);
+        let alerted = [meet("firefox", Evidence::MicActive), zoom_web.clone()];
+        assert_eq!(detect_tracked(&firefox_dump(4242), &alerted, None), alerted.to_vec());
+    }
+
+    #[test]
+    fn without_the_window_list_new_browser_calls_are_skipped_and_native_calls_kept() {
+        let mut objects: Vec<serde_json::Value> = serde_json::from_str(&firefox_dump(4242)).unwrap();
+        objects.push(zoom_stream());
+        assert_eq!(
+            detect_tracked(&dump(objects), &[], None),
+            vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]
+        );
+    }
+
+    #[test]
+    fn an_alerted_native_call_does_not_claim_a_browser_stream() {
+        let alerted = [Detection::new("Zoom", "zoom", Evidence::MicActive)];
+        assert_eq!(detect_tracked(&firefox_dump(4242), &alerted, Some(vec![])), vec![]);
+    }
+
+    #[test]
+    fn browser_meeting_title_of_another_process_does_not_count() {
+        let windows = vec![(7777, "Meet - abc-defg-hij - Google Chrome".to_string())];
+        assert_eq!(detect(&firefox_dump(4242), windows), None);
+    }
+
+    #[test]
+    fn chrome_audio_service_child_is_attributed_to_browser_window() {
+        // Chrome records from its audio-service utility process; the X11
+        // window belongs to the parent browser process.
+        let json = dump(vec![stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "Google Chrome input",
+            "application.name": "Google Chrome",
+            "application.process.binary": "chrome",
+            "application.process.id": 5001
+        }))]);
+        let parent_of = |pid: u32| match pid {
+            5001 => Some(5000),
+            5000 => Some(1),
+            _ => None,
+        };
+        let windows = vec![(5000, "Zoom Meeting - Google Chrome".to_string())];
+        assert_eq!(
+            detect_with(&json, windows, &parent_of, &MeetingDetectionSettings::default()),
+            Some(("Zoom".to_string(), "chrome".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn monitor_and_peak_meter_streams_are_ignored() {
+        let monitor_flag = dump(vec![stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "zoom",
+            "application.process.binary": "zoom",
+            "stream.monitor": true
+        }))]);
+        let monitor_target = dump(vec![stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "zoom-share-audio",
+            "target.object": "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor",
+            "application.process.binary": "zoom"
+        }))]);
+        let capture_sink = dump(vec![stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "zoom-loopback",
+            "stream.capture.sink": "true",
+            "application.process.binary": "zoom"
+        }))]);
+        let peak_meter = dump(vec![stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "Zoom",
+            "media.name": "Peak detect",
+            "application.process.binary": "zoom"
+        }))]);
+        for json in [monitor_flag, monitor_target, capture_sink, peak_meter] {
+            assert_eq!(detect(&json, vec![]), None, "{json}");
+        }
+        let speakerphone = dump(vec![stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "Zoom speakerphone input",
+            "application.process.binary": "zoom"
+        }))]);
+        assert!(detect(&speakerphone, vec![]).is_some());
+    }
+
+    #[test]
+    fn our_own_capture_stream_is_ignored() {
+        let by_pid = dump(vec![stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "Microphone",
+            "application.name": "Zoom",
+            "application.process.binary": "zoom",
+            "application.process.id": SELF_PID
+        }))]);
+        let by_name = dump(vec![stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "Meetily",
+            "application.name": "Meetily",
+            "application.process.binary": ".meetily-wrapped",
+            "application.process.id": 1234
+        }))]);
+        assert_eq!(detect(&by_pid, vec![]), None);
+        // A user keyword like "meet" would otherwise match ".meetily-wrapped".
+        let settings = MeetingDetectionSettings {
+            meeting_apps: vec!["meet".to_string()],
+            ..MeetingDetectionSettings::default()
+        };
+        assert_eq!(detect_with(&by_name, vec![], &no_parent, &settings), None);
+    }
+
+    #[test]
+    fn ignored_apps_are_respected() {
+        let settings = MeetingDetectionSettings {
+            ignored_apps: vec!["zoom".to_string()],
+            ..MeetingDetectionSettings::default()
+        };
+        assert_eq!(detect_with(&zoom_dump(), vec![], &no_parent, &settings), None);
+    }
+
+    #[test]
+    fn malformed_pw_dump_yields_no_detection() {
+        for json in ["", "not json", "{\"id\": 1}", "[{\"id\": 1,", "[1, \"two\"]"] {
+            assert_eq!(detect(json, vec![]), None, "{json:?}");
+        }
+        assert_eq!(parse_pw_dump_mic_holders("not json"), None);
+        assert_eq!(parse_pw_dump_mic_holders("[1, \"two\"]"), Some(vec![]));
+    }
+
+    #[test]
+    fn holder_attribution_falls_back_to_client_props() {
+        // Observed on PipeWire 1.x: ALSA/pulse stream nodes may carry only
+        // client.id, with application.* on the client. pipewire.sec.pid there
+        // is the pipewire-pulse server's PID, not the app's, so it is unused.
+        let json = dump(vec![
+            serde_json::json!({
+                "id": 75, "type": "PipeWire:Interface:Client",
+                "info": { "props": {
+                    "application.name": "Slack",
+                    "application.process.binary": "slack",
+                    "application.process.id": 60606,
+                    "pipewire.sec.pid": 4369
+                }}
+            }),
+            stream(serde_json::json!({
+                "media.class": "Stream/Input/Audio",
+                "node.name": "WEBRTC VoiceEngine",
+                "client.id": 75
+            })),
+        ]);
+        assert_eq!(
+            parse_pw_dump_mic_holders(&json),
+            Some(vec![MicHolder {
+                binary: "slack".to_string(),
+                app_name: "slack".to_string(),
+                pid: Some(60606),
+                capturing: true,
+            }])
+        );
+    }
+
+    fn with_state(stream: serde_json::Value, state: &str) -> serde_json::Value {
+        let mut stream = stream;
+        stream["info"]["state"] = serde_json::json!(state);
+        stream
+    }
+
+    fn zoom_stream() -> serde_json::Value {
+        stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "ZOOM VoiceEngine",
+            "application.name": "ZOOM VoiceEngine",
+            "application.process.binary": "zoom",
+            "application.process.id": 31337
+        }))
+    }
+
+    #[test]
+    fn idle_or_suspended_stream_is_held_but_not_capturing() {
+        let settings = MeetingDetectionSettings::default();
+        for state in ["idle", "suspended"] {
+            let json = dump(vec![with_state(zoom_stream(), state)]);
+            assert_eq!(
+                detect_all(&json, vec![], &no_parent, &settings),
+                vec![Detection::new("Zoom", "zoom", Evidence::MicIdle)],
+                "{state}"
+            );
+        }
+        let running = dump(vec![zoom_stream()]);
+        assert_eq!(
+            detect_all(&running, vec![], &no_parent, &settings),
+            vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]
+        );
+    }
+
+    #[test]
+    fn muted_browser_meeting_is_idle_evidence() {
+        // Chrome keeps its Meet capture stream but idles it while muted.
+        let json = dump(vec![with_state(
+            stream(serde_json::json!({
+                "media.class": "Stream/Input/Audio",
+                "node.name": "Google Chrome input",
+                "application.name": "Google Chrome",
+                "application.process.binary": "chrome",
+                "application.process.id": 5000
+            })),
+            "idle",
+        )]);
+        let windows = vec![(5000, "Meet – fsn-hkkv-hay - Google Chrome".to_string())];
+        assert_eq!(
+            detect_all(&json, windows, &no_parent, &MeetingDetectionSettings::default()),
+            vec![Detection::new("Google Meet", "chrome", Evidence::MicIdle)]
+        );
+    }
+
+    #[test]
+    fn every_call_holding_the_mic_is_reported_once() {
+        let slack = stream(serde_json::json!({
+            "media.class": "Stream/Input/Audio",
+            "node.name": "WEBRTC VoiceEngine",
+            "application.name": "Slack",
+            "application.process.binary": "slack",
+            "application.process.id": 60606
+        }));
+        // Two Zoom streams, one idle: one Zoom call, capturing.
+        let json = dump(vec![with_state(zoom_stream(), "idle"), zoom_stream(), slack]);
+        assert_eq!(
+            detect_all(&json, vec![], &no_parent, &MeetingDetectionSettings::default()),
+            vec![
+                Detection::new("Zoom", "zoom", Evidence::MicActive),
+                Detection::new("Slack", "slack", Evidence::MicActive),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_xprop_client_list_and_window_properties() {
+        assert_eq!(
+            parse_xprop_client_list("_NET_CLIENT_LIST(WINDOW): window id # 0x1e00003, 0x2400004\n"),
+            vec!["0x1e00003".to_string(), "0x2400004".to_string()]
+        );
+        assert_eq!(parse_xprop_client_list("_NET_CLIENT_LIST:  not found.\n"), Vec::<String>::new());
+        let props = "_NET_WM_PID(CARDINAL) = 4242\n_NET_WM_NAME(UTF8_STRING) = \"Meet - abc-defg-hij \\\"Q4\\\" — Mozilla Firefox\"\n";
+        assert_eq!(
+            parse_xprop_window(props),
+            Some((4242, "Meet - abc-defg-hij \"Q4\" — Mozilla Firefox".to_string()))
+        );
+        assert_eq!(parse_xprop_window("_NET_WM_PID:  not found.\n_NET_WM_NAME(UTF8_STRING) = \"x\"\n"), None);
+    }
+
+    #[test]
+    fn parses_wmctrl_window_list() {
+        let out = "0x01e00003  0 4242   host Meet - abc-defg-hij — Mozilla Firefox\n0x02400004 -1 0      host Desktop\nbad line\n";
+        assert_eq!(
+            parse_wmctrl_windows(out),
+            vec![(4242, "Meet - abc-defg-hij — Mozilla Firefox".to_string())]
+        );
+    }
+}
+
+/// The helper deadline, against `sh` standing in for pw-dump/xprop/wmctrl.
+#[cfg(all(test, target_os = "linux"))]
+mod helper_timeout_tests {
+    use super::run_with_timeout;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn helper_output_is_returned() {
+        let out = run_with_timeout("sh", &["-c", "echo hello"], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.as_deref(), Some("hello\n"));
+    }
+
+    #[test]
+    fn helper_that_closes_stdout_then_stalls_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let out = run_with_timeout("sh", &["-c", "exec >&-; exec sleep 30"], Duration::from_millis(500)).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(out, None, "a helper that never exits gives no result");
+        assert!(elapsed < Duration::from_secs(5), "returned after {elapsed:?}");
+    }
+
+    #[test]
+    fn helper_that_holds_stdout_open_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let out = run_with_timeout("sh", &["-c", "exec sleep 30"], Duration::from_millis(500)).unwrap();
+        assert_eq!(out, None);
+        assert!(started.elapsed() < Duration::from_secs(5), "returned after {:?}", started.elapsed());
+    }
+}
+
+/// The Linux scan with stand-ins for `pw-dump`, `xprop` and `wmctrl`.
+#[cfg(all(test, target_os = "linux"))]
+mod linux_scan_tests {
+    use super::{linux_scan, x11_window_titles, Detection, Evidence, MeetingDetectionSettings, WindowTitles};
+    use std::time::{Duration, Instant};
+
+    /// The scan when `pw-dump` printed `pw_dump` (`None`: it failed or timed out).
+    fn scan_with(pw_dump: Option<&'static str>) -> Option<Vec<Detection>> {
+        let sys = sysinfo::System::new();
+        let run = move |program: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> {
+            assert_eq!(program, "pw-dump", "nothing else runs when no browser holds the mic");
+            Ok(pw_dump.map(str::to_string))
+        };
+        linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).expect("pw-dump started")
+    }
+
+    #[test]
+    fn a_failed_or_timed_out_pw_dump_is_no_snapshot() {
+        assert_eq!(scan_with(None), None);
+    }
+
+    #[test]
+    fn unparseable_pw_dump_output_is_no_snapshot() {
+        for out in ["", "not json", "{\"id\": 1}", "[{\"id\": 1,"] {
+            assert_eq!(scan_with(Some(out)), None, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_without_mic_holders_is_an_empty_scan() {
+        assert_eq!(scan_with(Some("[]")), Some(vec![]));
+    }
+
+    /// A browser holding the mic is a call only with a meeting window: when
+    /// the window list could not be read in time, a new browser stream is
+    /// skipped, and the calls that need no window are still reported.
+    #[test]
+    fn a_browser_stream_whose_windows_were_not_read_in_time_is_skipped() {
+        let streams = serde_json::json!([
+            {
+                "id": 80,
+                "type": "PipeWire:Interface:Node",
+                "info": { "state": "running", "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "Firefox",
+                    "application.process.binary": "firefox",
+                    "application.process.id": 4242
+                }}
+            },
+            {
+                "id": 81,
+                "type": "PipeWire:Interface:Node",
+                "info": { "state": "running", "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "ZOOM VoiceEngine",
+                    "application.process.binary": "zoom",
+                    "application.process.id": 31337
+                }}
+            }
+        ])
+        .to_string();
+        let sys = sysinfo::System::new();
+        let run = move |program: &str, args: &[&str], timeout: Duration| -> std::io::Result<Option<String>> {
+            match (program, args.first().copied()) {
+                ("pw-dump", _) => Ok(Some(streams.clone())),
+                ("xprop", Some("-root")) => Ok(Some("_NET_CLIENT_LIST(WINDOW): window id # 0x1, 0x2\n".into())),
+                // The X server stops answering.
+                _ => {
+                    std::thread::sleep(timeout);
+                    Ok(None)
+                }
+            }
+        };
+        let scan = linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).unwrap();
+        assert_eq!(scan, Some(vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]));
+    }
+
+    #[test]
+    fn windows_read_in_time_are_listed() {
+        let run = |program: &str, args: &[&str], _: Duration| -> std::io::Result<Option<String>> {
+            Ok(match (program, args.first().copied(), args.get(1).copied()) {
+                ("xprop", Some("-root"), _) => Some("_NET_CLIENT_LIST(WINDOW): window id # 0x1, 0x2\n".into()),
+                ("xprop", _, Some("0x1")) => Some("_NET_WM_PID(CARDINAL) = 7\n_NET_WM_NAME(UTF8_STRING) = \"Meet\"\n".into()),
+                // A window closed between the list and its lookup.
+                _ => None,
+            })
+        };
+        assert_eq!(
+            x11_window_titles(&run, Duration::from_secs(2)),
+            WindowTitles::Listed(vec![(7, "Meet".to_string())])
+        );
+    }
+
+    #[test]
+    fn the_window_lookup_has_one_deadline_for_all_windows() {
+        let ids: Vec<String> = (1..=20).map(|i| format!("0x{i:x}")).collect();
+        let root = format!("_NET_CLIENT_LIST(WINDOW): window id # {}\n", ids.join(", "));
+        let run = |program: &str, args: &[&str], timeout: Duration| -> std::io::Result<Option<String>> {
+            match (program, args.first().copied()) {
+                ("xprop", Some("-root")) => Ok(Some(root.clone())),
+                // An X server that stopped answering after the client list:
+                // every lookup runs into the deadline it is given.
+                _ => {
+                    std::thread::sleep(timeout);
+                    Ok(None)
+                }
+            }
+        };
+        let budget = Duration::from_millis(200);
+        let started = Instant::now();
+        assert_eq!(x11_window_titles(&run, budget), WindowTitles::TimedOut, "out of time: nothing is known");
+        let elapsed = started.elapsed();
+        assert!(elapsed < budget * 3, "the lookup took {elapsed:?} on a {budget:?} budget");
+    }
+
+    fn firefox_and_zoom_streams() -> String {
+        serde_json::json!([
+            {
+                "id": 80,
+                "type": "PipeWire:Interface:Node",
+                "info": { "state": "running", "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "Firefox",
+                    "application.process.binary": "firefox",
+                    "application.process.id": 4242
+                }}
+            },
+            {
+                "id": 81,
+                "type": "PipeWire:Interface:Node",
+                "info": { "state": "running", "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "ZOOM VoiceEngine",
+                    "application.process.binary": "zoom",
+                    "application.process.id": 31337
+                }}
+            }
+        ])
+        .to_string()
+    }
+
+    fn not_installed() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "not installed")
+    }
+
+    #[test]
+    fn without_pw_dump_the_scan_reports_the_error_so_process_names_are_used() {
+        let sys = sysinfo::System::new();
+        let run = |_: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> { Err(not_installed()) };
+        assert!(linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).is_err());
+    }
+
+    #[test]
+    fn without_xprop_or_wmctrl_there_is_no_window_list() {
+        let run = |_: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> { Err(not_installed()) };
+        assert_eq!(x11_window_titles(&run, Duration::from_secs(2)), WindowTitles::NoHelper);
+    }
+
+    #[test]
+    fn without_an_x_server_answering_there_is_no_window_list() {
+        // Wayland without XWayland: the helpers run but cannot open a display.
+        let run = |_: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> { Ok(None) };
+        assert_eq!(x11_window_titles(&run, Duration::from_secs(2)), WindowTitles::Unanswered);
+    }
+
+    #[test]
+    fn an_x_server_without_windows_is_an_empty_list() {
+        let run = |program: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> {
+            Ok(match program {
+                "xprop" => Some("_NET_CLIENT_LIST(WINDOW): window id # \n".into()),
+                _ => Some(String::new()),
+            })
+        };
+        assert_eq!(x11_window_titles(&run, Duration::from_secs(2)), WindowTitles::Listed(vec![]));
+    }
+
+    /// No window titles (no X11 helpers, or Wayland without XWayland): a
+    /// browser holding the mic is not a call, a meeting app still is.
+    #[test]
+    fn without_window_titles_native_calls_are_still_detected() {
+        for helpers_installed in [false, true] {
+            let streams = firefox_and_zoom_streams();
+            let sys = sysinfo::System::new();
+            let run = move |program: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> {
+                match program {
+                    "pw-dump" => Ok(Some(streams.clone())),
+                    _ if helpers_installed => Ok(None),
+                    _ => Err(not_installed()),
+                }
+            };
+            let scan = linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).unwrap();
+            assert_eq!(
+                scan,
+                Some(vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]),
+                "helpers installed: {helpers_installed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_process_snapshot_knows_parents() {
+        // Chrome captures in a child of the process that owns the window.
+        let sys = super::process_snapshot();
+        let parent = sys.process(sysinfo::Pid::from_u32(std::process::id())).and_then(|p| p.parent());
+        assert!(parent.is_some(), "the test process has a parent");
+    }
+}
+
+/// Live checks against the running PipeWire and X11 session. Ignored by
+/// default: they need `pw-dump`, `xprop` and a desktop session.
+#[cfg(all(test, target_os = "linux"))]
+mod linux_live_tests {
+    #[test]
+    #[ignore]
+    fn live_pw_dump_parses() {
+        let json = super::run_with_timeout("pw-dump", &[], std::time::Duration::from_secs(5))
+            .expect("pw-dump installed")
+            .expect("pw-dump succeeded");
+        let holders = super::parse_pw_dump_mic_holders(&json).expect("pw-dump output parses");
+        eprintln!("live mic holders: {holders:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_x11_window_titles_are_listed() {
+        let super::WindowTitles::Listed(windows) =
+            super::x11_window_titles(&super::run_with_timeout, std::time::Duration::from_secs(2))
+        else {
+            panic!("no window list");
+        };
+        eprintln!("live windows: {}", windows.len());
+        assert!(!windows.is_empty(), "expected visible X11 windows with _NET_WM_PID");
+    }
+}
+
 
 /// Start dwell and end grace, independent of the platform scan.
 #[cfg(test)]
@@ -910,7 +2135,8 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
             }
 
             let scan_settings = current.clone();
-            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_apps(&scan_settings)).await {
+            let alerted = TRACKER.lock().unwrap().as_ref().map(DetectionTracker::alerted_calls).unwrap_or_default();
+            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_apps(&scan_settings, &alerted)).await {
                 Ok(scan) => scan,
                 Err(error) => { log::warn!("Meeting detection scan failed: {error}"); None }
             };
