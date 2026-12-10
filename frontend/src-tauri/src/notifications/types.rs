@@ -111,8 +111,34 @@ impl Default for NotificationTimeout {
     }
 }
 
+/// Action id of the meeting prompt's button that starts a recording.
+pub const START_RECORDING_ACTION: &str = "start_recording";
+/// Action id of the meeting prompt's button that dismisses it.
+pub const SKIP_ACTION: &str = "skip";
+
 // Helper functions for creating common notifications
 impl Notification {
+    /// Meeting Detection's prompt for a detected meeting, with Start recording
+    /// and Skip buttons. Linux shows the buttons (see `native_linux`); the
+    /// Windows toast adds its own Start recording button; elsewhere the
+    /// buttons are dropped. Test type: shown whenever notifications are
+    /// allowed at all.
+    pub fn meeting_detected(app: &str) -> Self {
+        let button = |id: &str, title: &str| NotificationAction {
+            id: id.to_string(),
+            title: title.to_string(),
+            action_type: NotificationActionType::Button,
+        };
+        Notification::new(format!("{app} meeting detected"), "Start recording this meeting now?", NotificationType::Test)
+            .add_action(button(START_RECORDING_ACTION, "Start recording"))
+            .add_action(button(SKIP_ACTION, "Skip"))
+    }
+
+    /// Whether this notification carries the Start recording button.
+    pub fn offers_start_recording(&self) -> bool {
+        self.actions.iter().any(|action| action.id == START_RECORDING_ACTION)
+    }
+
     pub fn recording_started(meeting_name: Option<String>) -> Self {
         let body = match meeting_name {
             Some(name) => format!("Recording started for meeting: {}", name),
@@ -195,5 +221,30 @@ impl Notification {
         )
         .with_priority(NotificationPriority::Normal)
         .with_timeout(NotificationTimeout::Seconds(5))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meeting_prompt_offers_start_recording_and_skip() {
+        let n = Notification::meeting_detected("Zoom");
+        assert_eq!(n.title, "Zoom meeting detected");
+        assert_eq!(n.body, "Start recording this meeting now?");
+        let actions: Vec<(&str, &str)> = n.actions.iter().map(|a| (a.id.as_str(), a.title.as_str())).collect();
+        assert_eq!(actions, vec![(START_RECORDING_ACTION, "Start recording"), (SKIP_ACTION, "Skip")]);
+        assert!(n.offers_start_recording());
+    }
+
+    #[test]
+    fn other_notifications_offer_no_start() {
+        assert!(!Notification::recording_stopped().offers_start_recording());
+        let skip_only = Notification::test_notification().add_action(NotificationAction {
+            id: SKIP_ACTION.to_string(),
+            title: "Skip".to_string(),
+            action_type: NotificationActionType::Button,
+        });
+        assert!(!skip_only.offers_start_recording());
     }
 }

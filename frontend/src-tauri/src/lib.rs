@@ -910,6 +910,7 @@ pub fn run() {
             notifications::commands::request_notification_permission,
             notifications::commands::show_notification,
             notifications::commands::show_simple_notification,
+            notifications::commands::show_meeting_detected_notification,
             notifications::commands::show_test_notification,
             notifications::commands::is_dnd_active,
             notifications::commands::get_system_dnd_status,

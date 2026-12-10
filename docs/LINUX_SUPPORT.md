@@ -87,6 +87,12 @@ microphone:
 - `DetectionTracker` requires a new microphone call to persist 10 seconds
   before prompting, so a microphone test stays silent, and ends a call 10
   seconds after its stream is gone. Several calls are tracked independently.
+- With native notifications on, the prompt is also a desktop notification
+  with **Start recording** and **Skip** buttons (`notifications/native_linux.rs`,
+  freedesktop D-Bus through `notify-rust`), since the Tauri plugin cannot add
+  buttons on Linux. Start emits `start-recording-from-notification`, like the
+  Windows toast; Skip, a body click or dismissal start nothing. Without a
+  notification server it falls back to the plugin's plain notification.
 
 Degradation is logged once per run:
 
