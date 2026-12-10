@@ -33,6 +33,10 @@ static SETTINGS: Mutex<Option<MeetingDetectionSettings>> = Mutex::new(None);
 /// Kept here so a monitor restart keeps tracking the calls already prompted
 /// for, and so `meeting_call_live` can ask it.
 static TRACKER: Mutex<Option<DetectionTracker>> = Mutex::new(None);
+/// Set once a `pw-dump` snapshot listed an audio node: PipeWire is this
+/// session's audio server, so a later failure says nothing about the calls.
+#[cfg(target_os = "linux")]
+static PIPEWIRE_AUDIO_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeetingDetectionSettings {
@@ -228,7 +232,7 @@ fn scan_for_meeting_apps(settings: &MeetingDetectionSettings, alerted: &[Detecti
     // Linux: the PipeWire mic-holder signal is authoritative when available;
     // process names alone fire on idle Zoom in the tray.
     #[cfg(target_os = "linux")]
-    match linux_scan(settings, &sys, alerted, &run_with_timeout) {
+    match linux_scan(settings, &sys, alerted, &run_with_timeout, &PIPEWIRE_AUDIO_SEEN) {
         Ok(result) => return result,
         Err(error) => {
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -851,23 +855,33 @@ fn x11_window_titles(run: RunHelper, budget: std::time::Duration) -> WindowTitle
 /// server: `pw-dump` cannot be started (not installed), fails (no PipeWire
 /// daemon answers), or lists no audio node (PipeWire running for screen
 /// sharing only, beside PulseAudio). The caller then uses process names.
+/// Once a snapshot has listed audio (`pipewire_audio_seen`), a failure or an
+/// audio-less snapshot is an unknown scan instead (PipeWire restarting).
 #[cfg(target_os = "linux")]
 fn linux_scan(
     settings: &MeetingDetectionSettings,
     sys: &sysinfo::System,
     alerted: &[Detection],
     run: RunHelper,
+    pipewire_audio_seen: &std::sync::atomic::AtomicBool,
 ) -> std::io::Result<Option<Vec<Detection>>> {
+    let not_audio_server = |reason: &str| {
+        if pipewire_audio_seen.load(Ordering::SeqCst) {
+            Ok(None)
+        } else {
+            Err(std::io::Error::other(reason.to_string()))
+        }
+    };
     let json = match run("pw-dump", &[], std::time::Duration::from_secs(5)) {
         Ok(Some(json)) => json,
-        Ok(None) => return Err(std::io::Error::other("pw-dump could not reach PipeWire")),
+        Ok(None) => return not_audio_server("pw-dump could not reach PipeWire"),
         Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
         Err(error) => return Err(error),
     };
     match pw_dump_has_audio_node(&json) {
         None => return Ok(None),
-        Some(false) => return Err(std::io::Error::other("PipeWire manages no audio")),
-        Some(true) => {}
+        Some(false) => return not_audio_server("PipeWire manages no audio"),
+        Some(true) => pipewire_audio_seen.store(true, Ordering::SeqCst),
     }
     let parent_of = |pid: u32| {
         sys.process(sysinfo::Pid::from_u32(pid))
@@ -1648,6 +1662,7 @@ mod helper_timeout_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_scan_tests {
     use super::{linux_scan, x11_window_titles, Detection, Evidence, MeetingDetectionSettings, WindowTitles};
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     /// The scan when `pw-dump` printed `pw_dump`.
@@ -1657,7 +1672,7 @@ mod linux_scan_tests {
             assert_eq!(program, "pw-dump", "nothing else runs when no browser holds the mic");
             Ok(Some(pw_dump.to_string()))
         };
-        linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).expect("PipeWire is the audio server")
+        linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run, &AtomicBool::new(false)).expect("PipeWire is the audio server")
     }
 
     fn scan_result(pw_dump: std::io::Result<Option<String>>) -> std::io::Result<Option<Vec<Detection>>> {
@@ -1666,7 +1681,7 @@ mod linux_scan_tests {
         let run = move |_: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> {
             pw_dump.lock().unwrap().take().expect("pw-dump runs once")
         };
-        linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run)
+        linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run, &AtomicBool::new(false))
     }
 
     /// `pw-dump` installed but no PipeWire daemon: it exits non-zero at once
@@ -1693,6 +1708,24 @@ mod linux_scan_tests {
             { "id": 40, "type": "PipeWire:Interface:Node", "info": { "props": { "media.class": "Video/Source", "node.name": "v4l2_input" } } }
         ]);
         assert!(scan_result(Ok(Some(json.to_string()))).is_err());
+    }
+
+    /// Once PipeWire has shown audio, a failed `pw-dump` (daemon restarting)
+    /// or a snapshot without audio nodes (not set up again yet) is an unknown
+    /// scan: falling back to process names would prompt for apps idling in
+    /// the tray.
+    #[test]
+    fn after_pipewire_showed_audio_a_failure_is_an_unknown_scan() {
+        let sys = sysinfo::System::new();
+        let seen = AtomicBool::new(false);
+        let scan = |pw_dump: Option<String>| {
+            let run = move |_: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> { Ok(pw_dump.clone()) };
+            linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run, &seen).map_err(|e| e.to_string())
+        };
+        let speakers = r#"[{"id": 50, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink"}}}]"#;
+        assert_eq!(scan(Some(speakers.into())), Ok(Some(vec![])));
+        assert_eq!(scan(None), Ok(None), "pw-dump failed");
+        assert_eq!(scan(Some("[]".into())), Ok(None), "no audio node");
     }
 
     #[test]
@@ -1749,7 +1782,7 @@ mod linux_scan_tests {
                 }
             }
         };
-        let scan = linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).unwrap();
+        let scan = linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run, &AtomicBool::new(false)).unwrap();
         assert_eq!(scan, Some(vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]));
     }
 
@@ -1825,7 +1858,7 @@ mod linux_scan_tests {
     fn without_pw_dump_the_scan_reports_the_error_so_process_names_are_used() {
         let sys = sysinfo::System::new();
         let run = |_: &str, _: &[&str], _: Duration| -> std::io::Result<Option<String>> { Err(not_installed()) };
-        assert!(linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).is_err());
+        assert!(linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run, &AtomicBool::new(false)).is_err());
     }
 
     #[test]
@@ -1866,7 +1899,7 @@ mod linux_scan_tests {
                     _ => Err(not_installed()),
                 }
             };
-            let scan = linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).unwrap();
+            let scan = linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run, &AtomicBool::new(false)).unwrap();
             assert_eq!(
                 scan,
                 Some(vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]),

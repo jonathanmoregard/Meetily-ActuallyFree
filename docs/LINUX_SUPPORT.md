@@ -103,8 +103,9 @@ Degradation is logged once per run:
   (PipeWire running for screen sharing only, beside PulseAudio). Then
   process-name matching, as before this change, and Labs auto-start has no
   active-media signal.
-- `pw-dump` exceeding its five-second deadline, or printing no snapshot: the
-  scan is unknown. It neither starts nor ends a call, and restarts pending
+- `pw-dump` exceeding its five-second deadline or printing no snapshot, or,
+  once a snapshot has listed audio this run, failing or listing no audio
+  (PipeWire restarting): the scan is unknown. It neither starts nor ends a call, and restarts pending
   dwell and end-grace timers rather than counting time across it.
 - No `xprop`/`wmctrl`, or no X server answering (a Wayland session without
   XWayland): browser calls are not detected; meeting apps still are. A window
