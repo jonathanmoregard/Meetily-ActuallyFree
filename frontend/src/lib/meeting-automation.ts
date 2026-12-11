@@ -1,13 +1,16 @@
 /**
- * Labs meeting automation. When meeting detection sees a call using the
- * microphone or camera, a recording starts; when that call ends, the
- * recording it started stops and saves. Recordings the user started are
- * never stopped by it.
+ * Ties a recording to the detected call it was started for: by the in-app
+ * detection prompt, or by Labs "start recording without asking". With Labs
+ * "stop recording when the call ends", that recording stops and saves when
+ * the call ends. Recordings the user started by hand are never tied to a
+ * call, so never stopped.
  *
  * The recorder owns the start and stop sequences, so the hand-off between the
  * detection events (in the root layout) and the recorder goes through
  * sessionStorage, which survives the page change to the recorder.
  */
+
+import { loadLabsPreferences } from '@/lib/labs';
 
 const PENDING_KEY = 'labsAutoStartPending';
 const ACTIVE_KEY = 'labsAutoRecordingProcess';
@@ -85,6 +88,16 @@ export function beginAutomatedRecording(call: AutomatedCall) {
 /** The call the running recording stops with, if automation started it. */
 export function automatedRecording(): AutomatedCall | null {
   return parse(read(ACTIVE_KEY));
+}
+
+/**
+ * The recording this call's end stops: the one tied to that call, while Labs
+ * "stop recording when the call ends" is on.
+ */
+export function recordingToStopFor(ended: AutomatedCall): AutomatedCall | null {
+  const call = automatedRecording();
+  if (!call || call.process !== ended.process || !loadLabsPreferences().meetingAutoStop) return null;
+  return call;
 }
 
 /** Recording stopped, or the user chose to keep it going after the call. */

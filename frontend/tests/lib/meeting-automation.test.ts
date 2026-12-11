@@ -2,15 +2,19 @@
 import { beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
-// The helpers hand off through sessionStorage and announce on window.
+// The helpers hand off through sessionStorage and announce on window; Labs
+// preferences are in localStorage.
 const store = new Map<string, string>();
+const prefs = new Map<string, string>();
 const announced: string[] = [];
+const storage = (map: Map<string, string>) => ({
+  getItem: (key: string) => map.get(key) ?? null,
+  setItem: (key: string, value: string) => void map.set(key, String(value)),
+  removeItem: (key: string) => void map.delete(key),
+});
 Object.assign(globalThis, {
-  sessionStorage: {
-    getItem: (key: string) => store.get(key) ?? null,
-    setItem: (key: string, value: string) => void store.set(key, String(value)),
-    removeItem: (key: string) => void store.delete(key),
-  },
+  sessionStorage: storage(store),
+  localStorage: storage(prefs),
   window: { dispatchEvent: (event: Event) => announced.push(event.type) },
 });
 
@@ -19,14 +23,23 @@ const {
   beginAutomatedRecording,
   endAutomatedRecording,
   markAutomatedStart,
+  recordingToStopFor,
   takeAutomatedStart,
 } = await import('../../src/lib/meeting-automation.ts');
+const { defaultLabsPreferences, saveLabsPreferences } = await import('../../src/lib/labs.ts');
 
 const zoom = { app: 'Zoom', process: 'Zoom.exe' };
+const teams = { app: 'Teams', process: 'ms-teams.exe' };
+
+function labs(meetingAutoStart: boolean, meetingAutoStop: boolean) {
+  saveLabsPreferences({ ...defaultLabsPreferences, meetingAutoStart, meetingAutoStop });
+  announced.length = 0;
+}
 
 describe('meeting automation hand-off', () => {
   beforeEach(() => {
     store.clear();
+    prefs.clear();
     announced.length = 0;
   });
 
@@ -58,5 +71,36 @@ describe('meeting automation hand-off', () => {
   test('ending with nothing running announces nothing', () => {
     endAutomatedRecording();
     assert.deepEqual(announced, []);
+  });
+});
+
+describe('stop when the call ends', () => {
+  beforeEach(() => {
+    store.clear();
+    prefs.clear();
+    announced.length = 0;
+  });
+
+  test('stops the recording tied to the call that ended', () => {
+    labs(false, true);
+    beginAutomatedRecording(zoom);
+    assert.deepEqual(recordingToStopFor(zoom), zoom);
+  });
+
+  test('leaves the tied recording running while the setting is off', () => {
+    labs(true, false);
+    beginAutomatedRecording(zoom);
+    assert.equal(recordingToStopFor(zoom), null);
+  });
+
+  test('never stops a recording started by hand', () => {
+    labs(true, true);
+    assert.equal(recordingToStopFor(zoom), null);
+  });
+
+  test('leaves a recording tied to another call running', () => {
+    labs(true, true);
+    beginAutomatedRecording(teams);
+    assert.equal(recordingToStopFor(zoom), null);
   });
 });
