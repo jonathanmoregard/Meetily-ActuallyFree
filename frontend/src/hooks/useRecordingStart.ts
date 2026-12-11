@@ -10,12 +10,11 @@ import { readPendingGroup } from '@/lib/groups';
 import { automaticTitle, beginLiveSession } from '@/lib/live-session';
 import { AUTO_START_KEY, START_RECORDING_EVENT, STOP_RECORDING_EVENT } from '@/lib/recording-launch';
 import {
-  beginAutomatedRecording,
   endAutomatedRecording,
+  recordingStartedFor,
   takeAutomatedStart,
   type AutomatedCall,
 } from '@/lib/meeting-automation';
-import { loadLabsPreferences } from '@/lib/labs';
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
 import { toast } from 'sonner';
@@ -168,8 +167,7 @@ export function useRecordingStart(
   const startRecording = useCallback(async (source: StartSource): Promise<boolean> => {
     // A detected call asked for this start (Labs meeting automation). A start
     // from the record button is the user's own and is never stopped for them.
-    const automated = takeAutomatedStart();
-    const call = source === 'home_page' ? null : automated;
+    const call = takeAutomatedStart(source === 'home_page');
     if (call && !(await meetingCallLive(call))) {
       console.log(`[Recording] Not starting: the ${call.app} call it was for has ended`);
       return false;
@@ -204,20 +202,22 @@ export function useRecordingStart(
       markRecordingStarted(startedAt);
       Analytics.trackButtonClick('start_recording', source);
       if (call) {
-        // Tied to the call first, then asked: a call ending after this point
-        // finds the recording through meeting-ended; one that ended during
-        // setup is no longer live.
-        beginAutomatedRecording(call);
+        // Tied to the call first (while "stop when the call ends" is on), then
+        // asked: a call ending after this point finds the recording through
+        // meeting-ended; one that ended during setup is no longer live.
+        const notice = recordingStartedFor(call);
         const live = await meetingCallLive(call);
-        if (!live && loadLabsPreferences().meetingAutoStop) {
+        if (!live && notice.offerKeepGoing) {
           // Stop it now, as its meeting-ended would have (this page is the recorder).
           toast(`${call.app} call ended`, { description: 'Meeting automation is stopping and saving the recording.' });
           window.dispatchEvent(new CustomEvent(STOP_RECORDING_EVENT));
-        } else if (live && loadLabsPreferences().meetingAutoStop) {
-          toast(`Recording your ${call.app} call`, {
-            description: 'It stops and saves when the call ends.',
+        } else {
+          toast(notice.title, {
+            description: notice.description,
             duration: 10000,
-            action: { label: "Don't stop it", onClick: () => endAutomatedRecording() },
+            action: notice.offerKeepGoing
+              ? { label: "Don't stop it", onClick: () => endAutomatedRecording() }
+              : undefined,
           });
         }
       }

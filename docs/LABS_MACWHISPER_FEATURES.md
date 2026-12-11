@@ -47,6 +47,21 @@ a successful start and runs the usual stop/save workflow only for an owned
 recording. Enabling Labs meeting automation also enables the existing Detection
 monitor; switching Labs off leaves ordinary detection prompts available.
 
+Start on a detection prompt (in-app, or the native notification whose prompt id
+`lib/meeting-prompts.ts` resolves to its call) makes the recording owned by
+that call only when `promptStartTiesCall` allows it: the detection had
+`active_media` and stop-at-call-end is on. A process-only detection is not
+enough: the scan drops it whenever another non-ignored app holds the
+microphone, and the resulting `meeting-ended` would stop a call still going. A
+recording for a call is owned only if stop-at-call-end is on when it starts
+(`recordingStartedFor`), so turning the switch on mid-call never stops a
+recording whose notice did not offer to keep it going. That notice ("Recording
+your X call") shows for every recording started for a call, with "Don't stop
+it" only while stop-at-call-end is on. A start from the record button never
+takes the pending call (`takeAutomatedStart(byHand)`).
+`tests/lib/meeting-automation.test.ts` and `tests/lib/meeting-prompts.test.ts`
+cover these decisions.
+
 The plan's proposal to bind the detected PID directly to per-app capture is not
 used. Browser PIDs can contain unrelated tabs, and process capture settings are
 independently selected by the user. The detector does not yet meter WASAPI

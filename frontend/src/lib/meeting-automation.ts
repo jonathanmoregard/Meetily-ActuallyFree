@@ -1,8 +1,9 @@
 /**
  * Ties a recording to the detected call it was started for: by the consent
- * prompt, or by Labs "start without asking". With Labs "stop when the call
- * ends", that recording stops and saves when the call ends. Recordings the
- * user started by hand are never tied to a call, so never stopped.
+ * prompt for a call using the microphone or camera, or by Labs "start without
+ * asking". With Labs "stop when the call ends", that recording stops and saves
+ * when the call ends. Recordings the user started by hand are never tied to a
+ * call, so never stopped.
  *
  * The recorder owns the start and stop sequences, so the hand-off between the
  * detection events (in the root layout) and the recorder goes through
@@ -10,6 +11,8 @@
  * call is still going is the detector's to say (`meeting_call_live`), so a
  * call that ends during the hand-off is not tracked here.
  */
+
+import { loadLabsPreferences } from './labs';
 
 const PENDING_KEY = 'labsAutoStartPending';
 const ACTIVE_KEY = 'labsAutoRecordingProcess';
@@ -71,13 +74,25 @@ export function markAutomatedStart(call: AutomatedCall) {
 }
 
 /**
- * The recorder takes the pending request when a start begins. It is cleared
- * whatever happens, so a later manual start is never mistaken for it.
+ * Whether Start on the detection prompt ties the recording to its call. Only a
+ * call seen using the microphone or camera: process-only detection reports an
+ * end whenever another app holds the microphone, which is no sign the call
+ * ended. Only while "stop when the call ends" is on, since the tie exists for
+ * that.
  */
-export function takeAutomatedStart(): AutomatedCall | null {
+export function promptStartTiesCall(activeMedia: boolean): boolean {
+  return activeMedia && loadLabsPreferences().meetingAutoStop;
+}
+
+/**
+ * The recorder takes the pending request when a start begins. It is cleared
+ * whatever happens, so a later manual start is never mistaken for it. A start
+ * by hand (the record button) never takes the call.
+ */
+export function takeAutomatedStart(byHand = false): AutomatedCall | null {
   const value = read(PENDING_KEY);
   writeKey(PENDING_KEY, null);
-  if (!value) return null;
+  if (!value || byHand) return null;
   try {
     const at = Number((JSON.parse(value) as { at?: number }).at ?? 0);
     if (!at || Date.now() - at > PENDING_TTL_MS) return null;
@@ -85,6 +100,23 @@ export function takeAutomatedStart(): AutomatedCall | null {
     return null;
   }
   return parse(value);
+}
+
+/**
+ * A recording for this call has started. It is tied to the call only while
+ * "stop when the call ends" is on, so turning that on later never stops it
+ * without the notice having offered to keep it going. Returns that notice,
+ * which shows either way since "start without asking" may have started the
+ * recording.
+ */
+export function recordingStartedFor(call: AutomatedCall) {
+  const stopsWithCall = loadLabsPreferences().meetingAutoStop;
+  if (stopsWithCall) beginAutomatedRecording(call);
+  return {
+    title: `Recording your ${call.app} call`,
+    description: stopsWithCall ? 'It stops and saves when the call ends.' : 'It keeps recording until you stop it.',
+    offerKeepGoing: stopsWithCall,
+  };
 }
 
 /** The recording now running was started for this call. */

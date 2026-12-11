@@ -1,7 +1,7 @@
 export interface LabsPreferences {
   /** A detected call that uses the mic or camera starts recording without the consent prompt. */
   meetingAutoStart: boolean;
-  /** A recording started for a detected call (from the prompt or automatically) stops and saves when the call ends. */
+  /** A recording started for a detected call (automatically, or from the prompt for a call using the mic or camera) stops and saves when the call ends. */
   meetingAutoStop: boolean;
   transcriptScrubbing: boolean;
   voiceProfiles: boolean;

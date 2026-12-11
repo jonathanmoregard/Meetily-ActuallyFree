@@ -34,6 +34,7 @@ import {
   automatedCallEnded,
   endAutomatedRecording,
   markAutomatedStart,
+  promptStartTiesCall,
   type AutomatedCall,
 } from '@/lib/meeting-automation'
 import { MeetingPrompts } from '@/lib/meeting-prompts'
@@ -312,12 +313,13 @@ export default function RootLayout({
   // Meeting Detection: prompt to start recording when a meeting app is detected.
   // Labs, two separate settings: "start without asking" records a call that is
   // using the microphone or camera instead of prompting; "stop when the call
-  // ends" stops and saves a recording started for a detected call, whether the
-  // prompt or automation started it. Recordings started by hand are never
-  // stopped. The compact bar's window never starts or stops recordings.
+  // ends" stops and saves a recording started for a detected call, by
+  // automation or by the prompt of a call using the microphone or camera.
+  // Recordings started by hand are never stopped. The compact bar's window
+  // never starts or stops recordings.
   useEffect(() => {
     if (!startupResolved || startupError || pendingCrashReport || isMinibar || !recordingNoticeAcknowledged) return
-    const startPromptedRecording = (call: { app: string; process: string } | null) => {
+    const startPromptedRecording = (start: { call: AutomatedCall; activeMedia: boolean } | null) => {
       if (showOnboarding) {
         toast.error('Please complete setup first', {
           description: 'Finish onboarding before you can start recording.',
@@ -325,7 +327,7 @@ export default function RootLayout({
         return;
       }
       // Ties the recording to the call, so "stop when the call ends" can act on it.
-      if (call) markAutomatedStart(call);
+      if (start && promptStartTiesCall(start.activeMedia)) markAutomatedStart(start.call);
       startRecordingAnywhere.current();
     };
     const unlisten = listen<{ app: string; process: string; notify: boolean; active_media: boolean }>(
@@ -334,13 +336,11 @@ export default function RootLayout({
         const { app, notify, active_media, process } = event.payload;
         console.log('[Layout] meeting-detected:', event.payload);
 
-        const startRecording = () => startPromptedRecording({ app, process });
-
         if (loadLabsPreferences().meetingAutoStart && active_media && !showOnboarding) {
           void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
             if (state.is_recording) return;
             markAutomatedStart({ app, process });
-            startRecording();
+            startRecordingAnywhere.current();
           }).catch((error) => console.error('Could not check recording state for meeting automation:', error));
           return;
         }
@@ -351,7 +351,7 @@ export default function RootLayout({
         // start-recording-from-notification below, naming this prompt. Both
         // Start actions start the recording for this call while the call
         // lasts; nothing starts without one.
-        const promptId = meetingPrompts.open({ app, process });
+        const promptId = meetingPrompts.open({ app, process }, active_media);
         if (notify) {
           invoke('show_meeting_detected_notification', { app, promptId }).catch(() => {});
         }
@@ -365,7 +365,7 @@ export default function RootLayout({
             label: 'Start recording',
             onClick: () => {
               const start = meetingPrompts.resolveStart({ prompt_id: promptId });
-              if (start.kind === 'call') startPromptedRecording(start.call);
+              if (start.kind === 'call') startPromptedRecording(start);
             },
           },
         });
@@ -381,7 +381,7 @@ export default function RootLayout({
         console.log('[Layout] Ignoring Start recording from an expired meeting prompt');
         return;
       }
-      startPromptedRecording(start.kind === 'call' ? start.call : null);
+      startPromptedRecording(start.kind === 'call' ? start : null);
     });
 
     // Only a recording started for this same detected call is stopped.
