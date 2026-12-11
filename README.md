@@ -27,7 +27,7 @@ On first launch, download a transcription model, select your microphone and comp
 
 The workspace includes Midnight, Vanilla, and Charcoal themes. [See the live recording screen](docs/images/v0.2.18/live-recording.png) or [browse the meeting library](docs/images/v0.2.18/meeting-workspace.png) in the demo screenshots.
 
-**Platform-specific and experimental features:** Windows can capture several chosen apps; macOS supports one running app at a time. The Linux preview captures a selected output. Optional Labs settings include waveform scrubbing, Clean/Verbatim transcript views, Whisper silence filtering, and Windows Parakeet encoder acceleration via DirectML. On Windows, meeting detection can prompt you; optional automation requires an eligible mic or camera signal to start recording.
+**Platform-specific and experimental features:** Windows can capture several chosen apps; macOS supports one running app at a time. The Linux preview captures a selected output. Optional Labs settings include waveform scrubbing, Clean/Verbatim transcript views, Whisper silence filtering, and Windows Parakeet encoder acceleration via DirectML. On Windows, meeting detection can prompt you. Two optional automation switches start recording without asking (this requires an eligible mic or camera signal) and stop a detected call's recording when the call ends.
 
 ## What stays local?
 

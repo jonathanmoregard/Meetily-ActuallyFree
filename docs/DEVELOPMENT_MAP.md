@@ -433,7 +433,7 @@ Whisper silence thresholds, or the clean transcript display. Settings > Labs
 holds the switches (`LabsSettings.tsx`, `lib/labs-features.ts`); the Whisper,
 voice-profile and Parakeet GPU switches also persist in native app data so they
 survive a WebView reload. Each feature also appears where it is used: the
-automation switch in Meeting detection, the waveform, slower speeds and
+two automation switches in Meeting detection, the waveform, slower speeds and
 Clean/Verbatim switch in the meeting player, voices on each contact's page and
 in the speaker card, and per-app capture (not a Labs feature) in Settings >
 Recording and the record card's system audio panel. Named profiles use

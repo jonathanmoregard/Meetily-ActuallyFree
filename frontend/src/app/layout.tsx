@@ -30,7 +30,7 @@ import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcess
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { loadLabsPreferences } from '@/lib/labs'
-import { automatedRecording, endAutomatedRecording, markAutomatedStart } from '@/lib/meeting-automation'
+import { endAutomatedRecording, markAutomatedStart, promptStartTiesCall, recordingToStopFor } from '@/lib/meeting-automation'
 import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
 import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
 import { RouteWarmup } from '@/components/RouteWarmup'
@@ -300,9 +300,12 @@ export default function RootLayout({
   }, [startupResolved, startupError, pendingCrashReport]);
 
   // Meeting Detection: prompt to start recording when a meeting app is detected.
-  // With Labs meeting automation on, a call that is using the microphone or
-  // camera starts a recording instead, and that recording stops when the call
-  // ends. The compact bar's window never starts or stops recordings.
+  // Labs, two separate settings: "start recording without asking" records a
+  // call that is using the microphone or camera instead of prompting; "stop
+  // recording when the call ends" stops and saves a recording started for a
+  // detected call that is using the microphone or camera, by the in-app prompt
+  // or automatically. Recordings started by hand are never stopped. The compact bar's window never starts or stops
+  // recordings.
   useEffect(() => {
     if (!startupResolved || startupError || pendingCrashReport || isMinibar || !recordingNoticeAcknowledged) return
     const unlisten = listen<{ app: string; process: string; notify: boolean; active_media: boolean }>(
@@ -318,14 +321,25 @@ export default function RootLayout({
             });
             return;
           }
-          startRecordingAnywhere.current();
+          if (!promptStartTiesCall(active_media)) {
+            startRecordingAnywhere.current();
+            return;
+          }
+          // Tied to this call, so "stop recording when the call ends" can act
+          // on it. A recording already running stays as it was: untied.
+          void invoke<{ is_recording?: boolean }>('get_recording_state')
+            .then((state) => {
+              if (!state.is_recording) markAutomatedStart({ app, process });
+            })
+            .catch((error) => console.error('Could not check recording state for a detected call:', error))
+            .finally(() => startRecordingAnywhere.current());
         };
 
-        if (loadLabsPreferences().meetingAutomation && active_media && !showOnboarding) {
+        if (loadLabsPreferences().meetingAutoStart && active_media && !showOnboarding) {
           void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
             if (state.is_recording) return;
             markAutomatedStart({ app, process });
-            startRecording();
+            startRecordingAnywhere.current();
           }).catch((error) => console.error('Could not check recording state for meeting automation:', error));
           return;
         }
@@ -350,7 +364,9 @@ export default function RootLayout({
       }
     );
 
-    // OS notification button → same start path as sidebar / in-app toast.
+    // OS notification button → same start path as sidebar / in-app toast. The
+    // event names no call (Windows puts the button on every toast), so this
+    // recording is not tied to one and is not stopped when a call ends.
     const unlistenStart = listen('start-recording-from-notification', () => {
       if (showOnboarding) {
         toast.error('Please complete setup first', {
@@ -361,18 +377,18 @@ export default function RootLayout({
       startRecordingAnywhere.current();
     });
 
-    // Only a recording that automation started for this same call is stopped.
+    // Only a recording started for this same call is stopped.
     const unlistenEnd = listen<{ app: string; process: string }>('meeting-ended', (event) => {
-      const call = automatedRecording();
-      if (!call || call.process !== event.payload.process || !loadLabsPreferences().meetingAutomation) return;
+      const call = recordingToStopFor(event.payload);
+      if (!call) return;
       void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
         if (!state.is_recording) {
           endAutomatedRecording();
           return;
         }
-        toast(`${call.app} call ended`, { description: 'Meeting automation is stopping and saving the recording.' });
+        toast(`${call.app} call ended`, { description: 'Stopping and saving the recording.' });
         requestRecordingStop((href) => router.push(href));
-      }).catch((error) => console.error('Could not check recording state for meeting automation:', error));
+      }).catch((error) => console.error('Could not check recording state for a call that ended:', error));
     });
 
     return () => {
