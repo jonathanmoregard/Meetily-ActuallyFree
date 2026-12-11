@@ -3641,6 +3641,7 @@ dependencies = [
  "memory-stats",
  "ndarray",
  "nnnoiseless",
+ "notify-rust",
  "objc",
  "once_cell",
  "ort",

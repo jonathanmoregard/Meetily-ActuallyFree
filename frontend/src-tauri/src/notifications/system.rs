@@ -49,6 +49,22 @@ impl<R: Runtime> SystemNotificationHandler<R> {
             }
         }
 
+        // Linux: the plugin cannot add buttons, so a prompt offering Start
+        // recording goes over D-Bus directly. On failure fall through to a
+        // plain notification.
+        #[cfg(target_os = "linux")]
+        if notification.offers_start_recording() {
+            match crate::notifications::native_linux::show_with_actions(&self.app_handle, &notification) {
+                Ok(()) => {
+                    log_info!("Showed Linux notification with actions: {}", notification.title);
+                    return Ok(());
+                }
+                Err(e) => {
+                    log_error!("Linux notification with actions failed ({e}); falling back to Tauri plugin");
+                }
+            }
+        }
+
         // Use Tauri notification for all platforms
         log_info!("Showing Tauri notification: {}", notification.title);
 

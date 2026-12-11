@@ -125,6 +125,25 @@ pub async fn show_simple_notification(
     }
 }
 
+/// Meeting Detection's native prompt for a detected meeting
+/// (`Notification::meeting_detected`). Its Start recording button emits
+/// `start-recording-from-notification`.
+#[tauri::command]
+pub async fn show_meeting_detected_notification(
+    app: String,
+    manager_state: State<'_, NotificationManagerState<Wry>>,
+) -> Result<(), String> {
+    let manager_lock = manager_state.read().await;
+    if let Some(manager) = manager_lock.as_ref() {
+        manager
+            .show_notification(Notification::meeting_detected(&app))
+            .await
+            .map_err(|e| format!("Failed to show notification: {}", e))
+    } else {
+        Err("Notification manager not initialized".to_string())
+    }
+}
+
 /// Show a test notification
 #[tauri::command]
 pub async fn show_test_notification(

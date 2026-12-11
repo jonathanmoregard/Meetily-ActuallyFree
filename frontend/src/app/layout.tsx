@@ -330,12 +330,11 @@ export default function RootLayout({
           return;
         }
 
-        // OS toast with a Start recording button (Windows native path).
+        // OS notification with a Start recording button (Windows toast; Linux
+        // desktop notification with Start recording / Skip). The button emits
+        // start-recording-from-notification below.
         if (notify) {
-          invoke('show_simple_notification', {
-            title: `${app} meeting detected`,
-            body: 'Start recording this meeting now?',
-          }).catch(() => {});
+          invoke('show_meeting_detected_notification', { app }).catch(() => {});
         }
 
         // In-app prompt with a one-click start action.

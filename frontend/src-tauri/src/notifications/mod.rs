@@ -10,6 +10,11 @@ pub mod manager;
 #[cfg(windows)]
 pub mod native_windows;
 
+// Linux-only: desktop notifications with Start recording / Skip buttons for
+// the meeting prompt (see native_linux.rs).
+#[cfg(target_os = "linux")]
+pub mod native_linux;
+
 // Re-export main types for easy access
 pub use types::{
     Notification, NotificationType, NotificationPriority, NotificationTimeout

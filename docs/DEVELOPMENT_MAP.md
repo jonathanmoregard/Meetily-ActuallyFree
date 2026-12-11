@@ -430,7 +430,8 @@ Labs roadmap features 1, 3, 7, 8, and 12 are mapped in
 [LABS_MACWHISPER_FEATURES.md](LABS_MACWHISPER_FEATURES.md). Read it before
 changing meeting detection, recorded audio seeking, named voice enrollment,
 Whisper silence thresholds, or the clean transcript display. Linux meeting
-detection (PipeWire microphone holders, browser window titles) is in
+detection (PipeWire microphone holders, browser window titles, the native
+Start/Skip notification) is in
 [LINUX_MEETING_DETECTION.md](LINUX_MEETING_DETECTION.md). Settings > Labs
 holds the switches (`LabsSettings.tsx`, `lib/labs-features.ts`); the Whisper,
 voice-profile and Parakeet GPU switches also persist in native app data so they
