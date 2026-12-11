@@ -23,7 +23,7 @@ const AUTOMATION: Array<{ key: AutomationKey; title: string; description: string
     key: "meetingAutoStop",
     title: "Stop recording when the call ends",
     description:
-      "Stop and save a recording when the call it was started for ends, from the prompt or without asking. Recordings you start yourself are never stopped.",
+      "Stop and save a recording when the call it was started for ends, without asking or from the prompt for a call using your microphone or camera. Recordings you start yourself are never stopped.",
     Icon: CircleStop,
   },
 ]

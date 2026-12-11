@@ -30,7 +30,7 @@ import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcess
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { loadLabsPreferences } from '@/lib/labs'
-import { endAutomatedRecording, markAutomatedStart, recordingToStopFor } from '@/lib/meeting-automation'
+import { endAutomatedRecording, markAutomatedStart, promptStartTiesCall, recordingToStopFor } from '@/lib/meeting-automation'
 import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
 import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
 import { RouteWarmup } from '@/components/RouteWarmup'
@@ -303,8 +303,8 @@ export default function RootLayout({
   // Labs, two separate settings: "start recording without asking" records a
   // call that is using the microphone or camera instead of prompting; "stop
   // recording when the call ends" stops and saves a recording started for a
-  // detected call, by the in-app prompt or automatically. Recordings started by
-  // hand are never stopped. The compact bar's window never starts or stops
+  // detected call that is using the microphone or camera, by the in-app prompt
+  // or automatically. Recordings started by hand are never stopped. The compact bar's window never starts or stops
   // recordings.
   useEffect(() => {
     if (!startupResolved || startupError || pendingCrashReport || isMinibar || !recordingNoticeAcknowledged) return
@@ -319,6 +319,10 @@ export default function RootLayout({
             toast.error('Please complete setup first', {
               description: 'Finish onboarding before you can start recording.',
             });
+            return;
+          }
+          if (!promptStartTiesCall(active_media)) {
+            startRecordingAnywhere.current();
             return;
           }
           // Tied to this call, so "stop recording when the call ends" can act

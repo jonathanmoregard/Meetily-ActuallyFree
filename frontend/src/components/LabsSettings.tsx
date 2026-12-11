@@ -46,7 +46,7 @@ const GROUPS: Array<{ title: string; features: Feature[] }> = [
         icon: CircleStop,
         title: 'Stop recording when the call ends',
         description:
-          'Stop and save a recording when the call it was started for ends, whether you started it from the meeting prompt or it started without asking. Recordings you start yourself are never stopped.',
+          'Stop and save a recording when the call it was started for ends, whether it started without asking or you started it from the meeting prompt for a call using your microphone or camera. Recordings you start yourself are never stopped.',
         where: 'Turns on meeting detection. A notice says when a call ending stops a recording.',
       },
     ],

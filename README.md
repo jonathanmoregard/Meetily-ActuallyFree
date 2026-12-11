@@ -136,8 +136,8 @@ Settings → **Labs** contains opt-in, experimental capabilities:
 - **Start recording without asking:** on supported Windows meeting-detection
   signals, start recording a detected call instead of prompting.
 - **Stop recording when the call ends:** stop and save a recording started for
-  a detected call, from the in-app prompt or without asking. Recordings you
-  start yourself are never stopped.
+  a detected call, without asking or from the in-app prompt for a call using
+  the microphone or camera. Recordings you start yourself are never stopped.
 - **Waveform scrubbing:** navigate audio visually, with additional slower
   playback speeds.
 - **Clean transcript:** switch between Clean and Verbatim views and use cleaned
