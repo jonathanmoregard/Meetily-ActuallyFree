@@ -609,6 +609,28 @@ pub fn run() {
                 log::warn!("Failed to resolve resource directory for templates");
             }
 
+            // SIGTERM (logout, `systemctl stop`) and SIGINT exit the way the
+            // tray's Quit does, so RunEvent::Exit runs the stop hooks and
+            // cleanup.
+            #[cfg(unix)]
+            {
+                let app_for_signals = _app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let (Ok(mut term), Ok(mut int)) =
+                        (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
+                    else {
+                        log::error!("Failed to listen for SIGTERM/SIGINT");
+                        return;
+                    };
+                    tokio::select! {
+                        _ = term.recv() => log::info!("SIGTERM received, exiting"),
+                        _ = int.recv() => log::info!("SIGINT received, exiting"),
+                    }
+                    app_for_signals.exit(0);
+                });
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
