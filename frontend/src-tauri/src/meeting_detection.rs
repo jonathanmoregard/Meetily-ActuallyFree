@@ -429,6 +429,12 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
                     if alerted.as_ref() != Some(&(friendly.clone(), process.clone(), active_media)) {
                         alerted = Some((friendly.clone(), process.clone(), active_media));
                         log::info!("🔔 Meeting app detected: {} ({})", friendly, process);
+                        crate::lifecycle_hooks::fire(
+                            &app,
+                            crate::lifecycle_hooks::HookEvent::MeetingDetected,
+                            None,
+                            Some(crate::lifecycle_hooks::DetectionInfo { app: friendly.clone(), process: process.clone() }),
+                        );
                         let _ = app.emit(
                             "meeting-detected",
                             MeetingDetectedPayload {
@@ -445,6 +451,12 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
                         let since = missing_since.get_or_insert_with(std::time::Instant::now);
                         if since.elapsed() >= std::time::Duration::from_secs(45) {
                             let _ = app.emit("meeting-ended", MeetingEndedPayload { app: app_name.clone(), process: process.clone() });
+                            crate::lifecycle_hooks::fire(
+                                &app,
+                                crate::lifecycle_hooks::HookEvent::MeetingEnded,
+                                None,
+                                Some(crate::lifecycle_hooks::DetectionInfo { app: app_name.clone(), process: process.clone() }),
+                            );
                             alerted = None;
                             missing_since = None;
                         }

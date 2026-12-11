@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add user lifecycle hooks: commands in `hooks.json` run on meeting detected/ended
+  and recording started/stopped, without a shell and without blocking recording
+  ([docs/HOOKS.md](docs/HOOKS.md)).
 - macOS stability candidate (0.2.22, not yet published): fix idle tap startup,
   keep microphone recording during a system-tap stall, refresh Audio Capture
   permission state, and show unknown backend start errors (#46/#47/#53).

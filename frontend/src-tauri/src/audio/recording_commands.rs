@@ -14,6 +14,8 @@ use std::sync::{
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
 
+use crate::lifecycle_hooks::{HookEvent, MeetingInfo};
+
 use super::{
     get_device_and_config,
     parse_audio_device,
@@ -223,6 +225,23 @@ pub struct TranscriptionStatus {
     pub chunks_in_queue: usize,
     pub is_processing: bool,
     pub last_activity_ms: u64,
+}
+
+/// Lifecycle-hook view of the recording; the folder exists once capture started.
+fn hook_meeting_info(manager: &RecordingManager) -> MeetingInfo {
+    MeetingInfo { title: manager.get_meeting_name(), folder: manager.get_meeting_folder() }
+}
+
+/// App exit with a recording still running: queue its `recording_stopped`
+/// hooks as a stop would, so the exit can wait for them. The stop guard is
+/// claimed and kept; the process is ending.
+pub fn queue_stop_hooks_at_exit<R: Runtime>(app: &AppHandle<R>) {
+    if IS_RECORDING.load(Ordering::SeqCst)
+        && IS_STOPPING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    {
+        let hook_meeting = RECORDING_MANAGER.lock().unwrap().as_ref().map(hook_meeting_info);
+        crate::lifecycle_hooks::fire(app, HookEvent::RecordingStopped, hook_meeting, None);
+    }
 }
 
 // ============================================================================
@@ -487,6 +506,8 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
         start_windows_audio_route_monitor(&app, &manager, resolved_system_device_name);
     }
 
+    let hook_meeting = hook_meeting_info(&manager);
+
     // Store the manager globally to keep it alive
     {
         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
@@ -571,6 +592,8 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     })) {
         warn!("Recording started, but the recording-started event failed: {}", error);
     }
+
+    crate::lifecycle_hooks::fire(&app, HookEvent::RecordingStarted, Some(hook_meeting), None);
 
     // Update tray menu to reflect recording state
     crate::tray::update_tray_menu(&app);
@@ -763,6 +786,8 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
         start_windows_audio_route_monitor(&app, &manager, resolved_system_device_name);
     }
 
+    let hook_meeting = hook_meeting_info(&manager);
+
     // Store the manager globally to keep it alive
     {
         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
@@ -849,6 +874,8 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
         warn!("Recording started, but the recording-started event failed: {}", error);
     }
 
+    crate::lifecycle_hooks::fire(&app, HookEvent::RecordingStarted, Some(hook_meeting), None);
+
     // Update tray menu to reflect recording state
     crate::tray::update_tray_menu(&app);
 
@@ -908,6 +935,9 @@ async fn stop_recording_impl<R: Runtime>(
         return Ok(StopOutcome::AlreadyStopping);
     }
     let _stop_guard = StopGuard;
+    // Stop hooks are queued before finalising; they never delay the stop.
+    let hook_meeting = RECORDING_MANAGER.lock().unwrap().as_ref().map(hook_meeting_info);
+    crate::lifecycle_hooks::fire(&app, HookEvent::RecordingStopped, hook_meeting, None);
 
     #[cfg(target_os = "windows")]
     super::windows_audio_sessions::stop_monitoring();
