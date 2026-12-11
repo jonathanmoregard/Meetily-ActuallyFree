@@ -40,11 +40,13 @@ Windows browser meeting window titles alongside the existing process and
 NonPackaged lease checks. Blocking scans run in `spawn_blocking`, and a monitor
 generation prevents duplicate loops after settings changes. The detector emits
 `meeting-detected` with `active_media` and `meeting-ended` after 45 seconds of
-missing signals. `DetectionTracker` tracks each prompted call (app and process)
+missing signals (10 seconds on Linux). `DetectionTracker` tracks each prompted call (app and process)
 on its own, so a second call appearing does not cancel the first call's
-`meeting-ended`; it survives monitor restarts. Labs auto-start acts only on an
-active Windows media lease; process-only detection still prompts. The frontend stores ownership only after
-a successful start and runs the usual stop/save workflow only for an owned
+`meeting-ended`; it survives monitor restarts. Labs auto-start acts only on
+active media: a Windows media lease, or a running PipeWire capture stream on
+Linux ([LINUX_MEETING_DETECTION.md](LINUX_MEETING_DETECTION.md)); process-only
+detection still prompts. The frontend stores ownership only after a successful
+start and runs the usual stop/save workflow only for an owned
 recording, matched by app and process. Before and right after starting, the
 recorder asks `meeting_call_live` whether its call is still tracked: a call
 that ended during setup is not recorded, or its recording is stopped at once.
@@ -64,7 +66,9 @@ The plan's proposal to bind the detected PID directly to per-app capture is not
 used. Browser PIDs can contain unrelated tabs, and process capture settings are
 independently selected by the user. The detector does not yet meter WASAPI
 sessions or distinguish a muted live call from an idle app with an open media
-lease. macOS and Linux have no active-media automation signal here. A detection
+lease. On Linux a muted call's idle PipeWire stream is told apart from a
+capturing one; it keeps a detected call but never starts one. macOS has no
+active-media automation signal here. A detection
 event is not proof a meeting is underway; users should test the Labs action
 against their conferencing apps before relying on it.
 
