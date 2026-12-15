@@ -253,7 +253,9 @@ pending unexpected-exit report on the next launch; the panic hook also writes a
 source-relative location and anonymous fingerprint. Clean shutdown removes only the current session's
 marker. This detects abrupt exits without trying to allocate a ZIP inside a
 failing process. If failures repeat before the prompt is resolved, the newest
-failure replaces the older pending report.
+failure replaces the older pending report. The pending report shows as a dialog over the
+running shell (`app/layout.tsx`); it never holds back the shell or its
+listeners, because a tray-only launch may never open the window to resolve it.
 
 After onboarding is resolved, `app/layout.tsx` checks for that pending report
 before mounting the application provider tree. This prevents service probes,

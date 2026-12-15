@@ -27,7 +27,8 @@ eight seconds it offers retry, but still accepts a late authoritative native
 response. Failure never implies onboarding completion. An attempt cleanup ignores
 responses from replaced attempts.
 
-The main shell now mounts `RecordingNotice` after setup and crash-report handling.
+The main shell now mounts `RecordingNotice` once setup status is known; a pending
+crash report shows over the shell and does not delay it.
 It reminds users to disclose recording and obtain legally required consent on
 each launch. “I understand” dismisses it for that shell lifetime; route changes
 do not reopen it. Only the unchecked-by-default permanent acknowledgement option
