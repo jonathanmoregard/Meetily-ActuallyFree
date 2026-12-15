@@ -350,7 +350,10 @@ function handle(cmd: string, args: Args): unknown {
         last_updated: now(),
       };
     case 'get_pending_crash_report':
-      return null;
+      // ?preview=crash shows the crash dialog over the running app.
+      return window.location.search.includes('preview=crash')
+        ? { reportId: 'preview-crash', crashType: 'unexpected_exit', detectedAt: now(), appVersion: '0.2.23' }
+        : null;
     case 'get_cuda_reconfiguration_status':
       return { reconfigurationRequired: false, compiledBackend: 'cpu', setupDownloadUrl: null };
     case 'check_first_launch':

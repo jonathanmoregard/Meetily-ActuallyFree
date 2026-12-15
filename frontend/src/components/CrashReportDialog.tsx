@@ -107,7 +107,9 @@ export default function CrashReportDialog({ report, onResolved }: CrashReportDia
     : 'Meetily did not shut down cleanly during the previous session.'
 
   return (
-    <Dialog open>
+    // Not modal: the app keeps running behind it (see app/layout.tsx), and a
+    // modal dialog would make its toasts, such as a meeting prompt, unclickable.
+    <Dialog open modal={false}>
       <DialogContent
         showCloseButton={false}
         onEscapeKeyDown={(event) => event.preventDefault()}

@@ -258,8 +258,10 @@ running shell (`app/layout.tsx`); it never holds back the shell or its
 listeners, because a tray-only launch may never open the window to resolve it.
 
 After onboarding is resolved, `app/layout.tsx` checks for that pending report
-before mounting the application provider tree. This prevents service probes,
-meeting loads, and transcript/audio recovery from running behind the prompt.
+and shows it as a non-modal dialog over the mounted application. Service probes,
+meeting loads, transcript/audio recovery and meeting detection run behind the
+prompt; a failure among them replaces the pending report with a newer one rather
+than losing it.
 The dialog has exactly **Send Report**, **Save
 ZIP**, and **Ignore**. Send Report creates the same local ZIP and opens a
 prefilled public GitHub issue for manual attachment because the project has no
