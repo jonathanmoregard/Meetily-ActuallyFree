@@ -268,7 +268,7 @@ export default function RootLayout({
     }
   }, []);
   useEffect(() => {
-    if (!startupResolved || startupError || pendingCrashReport) return
+    if (!startupResolved || startupError) return
     // Listen for tray recording toggle request
     const unlisten = listen('request-recording-toggle', () => {
       console.log('[Layout] Received request-recording-toggle from tray');
@@ -287,10 +287,10 @@ export default function RootLayout({
     return () => {
       unlisten.then(fn => fn());
     };
-  }, [showOnboarding, startupResolved, startupError, pendingCrashReport]);
+  }, [showOnboarding, startupResolved, startupError]);
 
   useEffect(() => {
-    if (!startupResolved || startupError || pendingCrashReport) return
+    if (!startupResolved || startupError) return
     const unlisten = listen<{ title: string; message: string }>(
       'recording-audio-route-warning',
       (event) => {
@@ -308,7 +308,7 @@ export default function RootLayout({
     return () => {
       unlisten.then((fn) => fn());
     };
-  }, [startupResolved, startupError, pendingCrashReport]);
+  }, [startupResolved, startupError]);
 
   // Meeting Detection: prompt to start recording when a meeting app is detected.
   // Labs, two separate settings: "start without asking" records a call that is
@@ -318,7 +318,7 @@ export default function RootLayout({
   // Recordings started by hand are never stopped. The compact bar's window
   // never starts or stops recordings.
   useEffect(() => {
-    if (!startupResolved || startupError || pendingCrashReport || isMinibar || !recordingNoticeAcknowledged) return
+    if (!startupResolved || startupError || isMinibar || !recordingNoticeAcknowledged) return
     const startPromptedRecording = (start: { call: AutomatedCall; activeMedia: boolean } | null) => {
       if (showOnboarding) {
         toast.error('Please complete setup first', {
@@ -407,7 +407,7 @@ export default function RootLayout({
       unlistenStart.then((fn) => fn());
       unlistenEnd.then((fn) => fn());
     };
-  }, [showOnboarding, startupResolved, startupError, pendingCrashReport, isMinibar, router, recordingNoticeAcknowledged]);
+  }, [showOnboarding, startupResolved, startupError, isMinibar, router, recordingNoticeAcknowledged]);
 
   // Handle file drop for audio import
   const handleFileDrop = useCallback((paths: string[]) => {
@@ -430,7 +430,7 @@ export default function RootLayout({
 
   // Listen for drag-drop events
   useEffect(() => {
-    if (!startupResolved || startupError || pendingCrashReport || showOnboarding) return
+    if (!startupResolved || startupError || showOnboarding) return
 
     const unlisteners: UnlistenFn[] = [];
     const cleanedUpRef = { current: false };
@@ -476,7 +476,7 @@ export default function RootLayout({
       cleanedUpRef.current = true;
       unlisteners.forEach((unlisten) => unlisten());
     };
-  }, [showOnboarding, startupResolved, startupError, pendingCrashReport, handleFileDrop]);
+  }, [showOnboarding, startupResolved, startupError, handleFileDrop]);
 
   // Handle import dialog close
   const handleImportDialogClose = useCallback((open: boolean) => {
@@ -529,14 +529,6 @@ export default function RootLayout({
             <p role="status">{startupError ?? 'Checking setup…'}</p>
             {startupError && <button onClick={() => { setStartupError(null); setStartupAttempt(value => value + 1); }}>Retry</button>}
           </main>
-        ) : pendingCrashReport ? (
-          <>
-            <div className="h-screen bg-[var(--af-bg)]" />
-            <CrashReportDialog
-              report={pendingCrashReport}
-              onResolved={() => setPendingCrashReport(null)}
-            />
-          </>
         ) : (
           <AnalyticsProvider>
             <RecordingStateProvider>
